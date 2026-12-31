@@ -3,6 +3,8 @@ mod demo;
 mod desktop;
 #[cfg(feature = "desktop")]
 mod live;
+#[cfg(feature = "desktop")]
+mod mcp;
 mod synthetic;
 
 use std::env;
@@ -16,6 +18,7 @@ const USAGE: &str = "Usage: rusty-outlook [option]
   --demo showcase          Open the synthetic work-mail showcase.
   --demo-persistent        Use synthetic SQLite storage.
   --forget-demo [switch]   Clear one synthetic account with the reader closed.
+  --mcp                    Connect a local AI agent to the running app.
   --sign-out               Forget the managed Chromium profile.
   --version                Show version.
   --help                   Show this message.";
@@ -82,6 +85,14 @@ fn main() -> ExitCode {
         #[cfg(feature = "desktop")]
         [arg] if arg == "--connect" => return desktop::run(None),
         #[cfg(feature = "desktop")]
+        [arg] if arg == "--mcp" || arg == "--mcp-demo" => {
+            let Ok(socket) = desktop::agents::socket(arg == "--mcp-demo") else {
+                eprintln!("Could not find this account's private directory.");
+                return ExitCode::FAILURE;
+            };
+            return mcp::serve(&socket);
+        }
+        #[cfg(feature = "desktop")]
         [arg] if arg == "--sign-out" => {
             let Ok(Some(_instance)) = desktop::instance::Instance::claim(false) else {
                 eprintln!(
@@ -89,6 +100,7 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             };
+            outlook_web::clear_opened();
             let cache = outlook_store::ProtectedCache::clear_system();
             if outlook_web::sign_out().is_err() || cache.is_err() {
                 eprintln!("Could not clear all local sign-in or mailbox data.");

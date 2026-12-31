@@ -1,15 +1,33 @@
 mod actions;
+pub(crate) mod agents;
+mod assist;
 mod calendar;
 mod compose;
+mod editor;
 mod files;
+mod formatted;
 mod icons;
+mod input;
 pub(super) mod instance;
 mod links;
+mod lookups;
+mod meeting;
+mod menus;
+mod notify;
+mod overview;
 mod panes;
+mod pictures;
+mod planner;
+#[cfg(target_os = "macos")]
+mod popup;
+mod preview;
 mod reading;
 mod search;
 mod theme;
 mod ui;
+#[cfg(target_os = "macos")]
+mod webmail;
+mod when;
 use icons::Icon;
 use panes::{Divider, Panes};
 use theme::{DARK, LIGHT, Palette};
@@ -43,8 +61,34 @@ use crate::{
 };
 use outlook_web::{Access, State};
 
+/// Command on macOS, Control elsewhere.
+fn command(modifiers: &gpui::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        modifiers.platform
+    } else {
+        modifiers.control
+    }
+}
+
+const FONT: &str = if cfg!(target_os = "macos") {
+    ".SystemUIFont"
+} else {
+    "Cantarell"
+};
+
+/// Rows a filtered list loads by itself. More are loaded on request.
+const FILTER_ROWS: usize = 400;
+/// Reminders are checked about every ten seconds.
+const REMIND_TICKS: u32 = 66;
+
+#[cfg(target_os = "macos")]
+gpui::actions!(rusty_outlook, [Quit]);
+
 pub fn run(config: Option<Config>) -> ExitCode {
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !cfg!(target_os = "macos")
+        && std::env::var_os("DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+    {
         eprintln!(
             "A graphical session is required. The terminal demo is available without the desktop feature."
         );
@@ -60,14 +104,29 @@ pub fn run(config: Option<Config>) -> ExitCode {
         None
     };
     let activation_failed = config.is_none() && instance.is_none();
+    if instance.is_some() {
+        outlook_web::clear_opened();
+    }
     let shutdown = Arc::new(AtomicBool::new(false));
     for signal in [SIGINT, SIGTERM] {
         let _ = signal_hook::flag::register(signal, shutdown.clone());
     }
     let status = Rc::new(Cell::new(ExitCode::SUCCESS));
     let result = status.clone();
+    let live = config.is_none() && !activation_failed;
     gpui_platform::application().run(move |cx: &mut App| {
+        if live {
+            cx.set_app_identity("io.github.y-ah.rusty-outlook", "Rusty Outlook");
+        }
         cx.on_window_closed(|cx, _| cx.quit()).detach();
+        #[cfg(target_os = "macos")]
+        {
+            cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
+            cx.set_menus(vec![
+                gpui::Menu::new("Rusty Outlook")
+                    .items([gpui::MenuItem::action("Quit Rusty Outlook", Quit)]),
+            ]);
+        }
         let options = WindowOptions {
             app_id: Some(
                 if config.is_some() {
@@ -94,22 +153,34 @@ pub fn run(config: Option<Config>) -> ExitCode {
                 let reader = cx.weak_entity();
                 window.on_window_should_close(cx, move |_, cx| {
                     reader
-                        .update(cx, |this: &mut Reader, cx| this.allow_close(cx))
+                        .update(cx, |this: &mut Reader, cx| {
+                            if this.stays_open() {
+                                cx.hide();
+                                return false;
+                            }
+                            this.allow_close(cx)
+                        })
                         .unwrap_or(true)
                 });
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);
                 cx.observe_window_bounds(window, |reader: &mut Reader, _, cx| {
                     if let Some(index) = reader.selected {
-                        reader
-                            .list_scroll
-                            .scroll_to_item(index, ScrollStrategy::Nearest);
+                        if reader.model.mail.is_some() {
+                            reader.show_row(index);
+                        }
                         cx.notify();
                     }
                 })
                 .detach();
 
                 let mut reader = Reader {
+                    notices: notify::Notices::default(),
+                    menus: menus::State::default(),
+                    arrival: None,
+                    marked: None,
+                    preview: None,
+                    formatted: formatted::State::default(),
                     colors: if matches!(
                         window.appearance(),
                         gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
@@ -120,6 +191,15 @@ pub fn run(config: Option<Config>) -> ExitCode {
                     },
                     composer: None,
                     calendar: calendar::CalendarState::default(),
+                    lookups: lookups::Lookups::default(),
+                    agents: agents::Agents::default(),
+                    assist: assist::Assist::default(),
+                    overview: overview::Overviews::default(),
+                    settings: if live {
+                        agents::Settings::load()
+                    } else {
+                        agents::Settings::default()
+                    },
                     choosing_destination: false,
                     review_link: None,
                     expanded_sections: HashSet::new(),
@@ -127,11 +207,14 @@ pub fn run(config: Option<Config>) -> ExitCode {
                     auto_read: false,
                     auto_read_request: None,
                     batch: Vec::new(),
+                    unread_only: false,
+                    next_open: None,
                     search: None,
                     panes: Panes::default(),
                     move_menu: None,
                     account_menu: false,
                     expanded: false,
+                    show_deleted: None,
                     compact: false,
                     drawer: false,
                     folder_scroll: ScrollHandle::new(),
@@ -150,6 +233,7 @@ pub fn run(config: Option<Config>) -> ExitCode {
                 reader.connect(cx);
                 if config.is_none() && !activation_failed {
                     reader.start_refresh(cx);
+                    reader.resume_agents(cx);
                 }
                 reader
             })
@@ -161,10 +245,21 @@ pub fn run(config: Option<Config>) -> ExitCode {
                 cx.update(|cx| cx.quit());
                 return;
             };
+            if live {
+                cx.update(|cx| notify::listen(handle, cx));
+            }
+            let mut ticks = 0_u32;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(150))
                     .await;
+                ticks = ticks.wrapping_add(1);
+                if live && ticks.is_multiple_of(REMIND_TICKS) {
+                    let _ = handle.update(cx, |reader, _, cx| {
+                        reader.remind(cx);
+                        reader.plan_overview(cx);
+                    });
+                }
                 if shutdown.load(Ordering::Relaxed) {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                     break;
@@ -189,20 +284,37 @@ struct Position {
 }
 
 struct Reader {
+    notices: notify::Notices,
+    menus: menus::State,
+    /// A clicked notification's conversation that is not listed yet.
+    arrival: Option<(Option<FolderId>, ConversationId)>,
+    marked: Option<input::Marked>,
+    preview: Option<preview::Preview>,
+    formatted: formatted::State,
     review_link: Option<url::Url>,
     expanded_sections: HashSet<(outlook_core::ItemId, &'static str)>,
     composer: Option<Box<compose::Composer>>,
     calendar: calendar::CalendarState,
+    lookups: lookups::Lookups,
+    agents: agents::Agents,
+    assist: assist::Assist,
+    overview: overview::Overviews,
+    settings: agents::Settings,
     choosing_destination: bool,
     auto_page: bool,
     auto_read: bool,
     auto_read_request: Option<u64>,
     batch: Vec<ConversationId>,
+    unread_only: bool,
+    /// Opened after the current conversation has been moved away.
+    next_open: Option<ConversationId>,
     search: Option<search::Search>,
     panes: Panes,
     move_menu: Option<actions::MoveMenu>,
     account_menu: bool,
     expanded: bool,
+    /// The conversation whose deleted messages are shown.
+    show_deleted: Option<ConversationId>,
     colors: Palette,
     compact: bool,
     drawer: bool,
@@ -277,9 +389,13 @@ impl Reader {
         }
         self.expanded = false;
         self.review_link = None;
+        self.reset_formatted(cx);
         self.expanded_sections.clear();
         self.composer = None;
         self.calendar = calendar::CalendarState::default();
+        self.lookups = lookups::Lookups::default();
+        self.assist = assist::Assist::default();
+        self.overview = overview::Overviews::default();
         self.choosing_destination = false;
         self.auto_read = false;
         self.auto_read_request = None;
@@ -310,6 +426,47 @@ impl Reader {
                             if id==reader.model.serial { reader.finish_transfer(result,cx); }
                             return;
                         }
+                        if let live::Update::Arrived(arrivals) = update {
+                            reader.announce(&arrivals, cx);
+                            return;
+                        }
+                        if matches!(update, live::Update::Signatures(_)) {
+                            reader.model.apply(generation, update);
+                            cx.notify();
+                            return;
+                        }
+                        if let live::Update::Found(answer) = update {
+                            let (lookup, found) = *answer;
+                            let rooms = lookup == outlook_web::Lookup::Rooms;
+                            reader.found(lookup, found, cx);
+                            if rooms {
+                                reader.rooms_found();
+                            }
+                            return;
+                        }
+                        if let live::Update::Upcoming(events) = update {
+                            reader.notices.upcoming(events);
+                            return;
+                        }
+                        if let live::Update::Stale(id, status) = &update
+                            && *id == reader.model.serial
+                            && matches!(reader.model.pending, Some(Action::Calendar(_)))
+                        {
+                            reader.calendar.status = Some(status);
+                        }
+                        if let live::Update::Formatted(message) = update {
+                            let thread = reader
+                                .selected_id()
+                                .and_then(|id| reader.model.mail.as_ref()?.thread(&id));
+                            reader.formatted.receive(*message, thread);
+                            cx.notify();
+                            return;
+                        }
+                        if let live::Update::FormattedDone(id, requested) = update {
+                            reader.formatted.finish(id, requested);
+                            cx.notify();
+                            return;
+                        }
                         if let live::Update::Draft(id, result) = update {
                             if id == reader.model.serial {
                                 reader.finish_draft(*result, cx);
@@ -328,6 +485,7 @@ impl Reader {
                                 if matches!(cmd.as_ref(), outlook_web::DraftCommand::Send(..))
                         );
                         let first = reader.model.mail.is_none();
+                        let failed = matches!(update, live::Update::Failed(_));
                         let writing = reader.writing();
                         let selected = reader.selected_id();
                         let just_opened = matches!(reader.model.pending, Some(Action::Thread(_)))
@@ -341,9 +499,20 @@ impl Reader {
                             reader.auto_page = false;
                         }
                         reader.model.apply(generation, update);
+                        if reader.config.is_none() {
+                            if first && reader.model.mail.is_some() {
+                                reader.watching(cx);
+                                reader.load_overviews();
+                            } else if !first && failed {
+                                reader.stopped_watching(cx);
+                            }
+                        }
                         if reader.model.mail.is_some() {
                             reader.update_search();
+                            let mut unloaded = false;
                             if writing && reader.model.pending.is_none() {
+                                // The change may have replaced this read.
+                                unloaded = true;
                                 reader.batch.clear();
                             } else if let Some(folder)=reader.model.mail.as_ref().and_then(Mailbox::active_folder) {
                                 reader.batch.retain(|id| folder.index_of(id).is_some());
@@ -377,7 +546,29 @@ impl Reader {
                             {
                                 reader.load_selected(cx);
                             }
-                            if reader.move_menu.as_ref().is_some_and(|m| Some(&m.conversation) != reader.selected_id().as_ref()) {
+                            if unloaded
+                                && let Some(id) = reader.next_open.take()
+                                && reader.selected.is_none()
+                                && let Some(index) = reader.folder().index_of(&id)
+                            {
+                                reader.select_row(index, cx);
+                            } else if unloaded && reader.config.is_none() {
+                                reader.load_selected(cx);
+                            }
+                            reader.respond_when_loaded(cx);
+                            if reader.model.pending.is_none() {
+                                reader.show_arrival(cx);
+                                // One fresh list is enough. Mail that has left the
+                                // Inbox must not pull the reader back later.
+                                if reader.model.pending.is_none()
+                                    && let Some((folder, _)) = reader.arrival.take()
+                                    && folder.is_some()
+                                {
+                                    reader.model.status =
+                                        "That conversation is no longer among the newest here.";
+                                }
+                            }
+                            if reader.move_menu.as_ref().is_some_and(|m| m.conversations != reader.chosen()) {
                                 reader.move_menu = None;
                             }
                         } else {
@@ -421,6 +612,15 @@ impl Reader {
         self.account_menu = false;
         self.confirm_sign_out = false;
         self.signing_out = true;
+        // Another account must not be readable without asking again.
+        self.set_agents(false, cx);
+        self.settings.overview = false;
+        self.settings.overview_until = None;
+        self.settings.save();
+        self.clear_notices(cx);
+        self.close_preview(cx);
+        self.reset_formatted(cx);
+        outlook_web::clear_opened();
         self.model.reset(State::SignedOut);
         self.selected = None;
         self.positions.clear();
@@ -430,6 +630,9 @@ impl Reader {
         self.review_link = None;
         self.composer = None;
         self.calendar = calendar::CalendarState::default();
+        self.lookups = lookups::Lookups::default();
+        self.assist = assist::Assist::default();
+        self.overview = overview::Overviews::default();
         self.choosing_destination = false;
         self.auto_read = false;
         self.auto_read_request = None;
@@ -609,8 +812,7 @@ impl Reader {
             }
         }
         self.selected = Some(index);
-        self.list_scroll
-            .scroll_to_item(index, ScrollStrategy::Nearest);
+        self.show_row(index);
         if self.model.pending != Some(Action::OpenInbox) && self.mail().thread(&id).is_none() {
             self.load_selected(cx);
             if changed && self.auto_read && matches!(self.model.pending, Some(Action::Thread(_))) {
@@ -620,6 +822,28 @@ impl Reader {
             self.auto_mark(cx);
         }
         cx.notify();
+    }
+
+    fn show_row(&mut self, index: usize) {
+        if let Some(place) = self.visible_rows().iter().position(|i| *i == index) {
+            self.list_scroll
+                .scroll_to_item(place, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Moves the open row by one within the listed rows.
+    fn step_row(&mut self, down: bool, cx: &mut Context<Self>) {
+        let rows = self.visible_rows();
+        let next = match self.selected {
+            None => rows.first(),
+            Some(open) if down => rows.iter().find(|i| **i > open),
+            Some(open) => rows.iter().rev().find(|i| **i < open),
+        };
+        match next {
+            Some(index) => self.select_row(*index, cx),
+            None if down => self.more(cx),
+            None => (),
+        }
     }
 
     fn load_selected(&mut self, cx: &mut Context<Self>) {
@@ -656,13 +880,46 @@ impl Reader {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // An unhandled character reaches the active field as platform text.
+        // Everything else is final here, except macOS window shortcuts.
+        let editing = self.text_target().is_some();
+        if editing && input::types_text(&event.keystroke) {
+            return;
+        }
         let key = &event.keystroke;
-        if key.modifiers.control && key.key == "m" {
+        let shortcut = command(&key.modifiers);
+        if shortcut && matches!(key.key.as_str(), "a" | "c") && self.page_focused() {
+            return;
+        }
+        // macOS offers an unclaimed shortcut again, so claim the ones used here.
+        if editing && !key.modifiers.platform || shortcut && input::shortcut(&key.key, editing) {
+            cx.stop_propagation();
+        }
+        // The input method still owns text that is being composed.
+        if shortcut
+            && key.key == "z"
+            && let Some(target) = self.text_target()
+            && self.marked_range(target).is_some()
+        {
+            return;
+        }
+        // Holding Paste a moment too long must not paste again.
+        if event.is_held && shortcut && !input::repeats(&key.key) {
+            return;
+        }
+        self.handle_key(event, window, cx);
+    }
+
+    fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if command(&key.modifiers) && key.key == "m" {
             window.minimize_window();
             return;
         }
-        if key.modifiers.control && key.key == "w" {
-            if self.allow_close(cx) {
+        if command(&key.modifiers) && key.key == "w" {
+            if self.stays_open() {
+                cx.hide();
+            } else if self.allow_close(cx) {
                 window.remove_window();
             }
             return;
@@ -678,24 +935,40 @@ impl Reader {
             self.compose_key(key, cx);
             return;
         }
-        if self.calendar_key(key, cx) {
+        if self.calendar_key(key, cx) || self.overview_key(key, cx) {
             return;
         }
-        if key.modifiers.control && key.key == "n" {
+        if key.key == "escape" && self.search.is_none() && self.visible_preview().is_some() {
+            self.close_preview(cx);
+            return;
+        }
+        if self.text_target() == Some(input::Target::Ask) {
+            self.assist_key(key, cx);
+            return;
+        }
+        if command(&key.modifiers) && key.key == "n" {
             self.start_mail(cx);
             return;
         }
-        if key.modifiers.control && self.search.is_none() && self.model.mail.is_some() {
+        if command(&key.modifiers) && self.search.is_none() && self.model.mail.is_some() {
             use outlook_core::compose::Response;
             match (key.key.as_str(), key.modifiers.shift) {
-                ("r", false) => return self.respond_to_first(Response::Reply, cx),
-                ("r", true) => return self.respond_to_first(Response::ReplyAll, cx),
-                ("f", true) => return self.respond_to_first(Response::Forward, cx),
+                ("r", false) => return self.respond_to_latest(Response::Reply, cx),
+                ("r", true) => return self.respond_to_latest(Response::ReplyAll, cx),
+                ("f", true) => return self.respond_to_latest(Response::Forward, cx),
                 _ => {}
             }
         }
-        if key.modifiers.control && key.key == "f" {
+        if command(&key.modifiers) && key.key == "f" {
             self.toggle_search(cx);
+            return;
+        }
+        if command(&key.modifiers)
+            && key.key == "a"
+            && self.search.is_none()
+            && self.model.mail.is_some()
+        {
+            self.select_visible(cx);
             return;
         }
         if self.search.is_some() {
@@ -757,9 +1030,16 @@ impl Reader {
                 cx.notify();
             }
             "escape" => self.cancel(cx),
-            "home" => self.select_row(0, cx),
-            "end" => self.select_row(self.folder().rows().len().saturating_sub(1), cx),
-            "enter" if self.selected.is_none() => self.select_row(0, cx),
+            "home" | "enter" if key.key == "home" || self.selected.is_none() => {
+                if let Some(first) = self.visible_rows().first() {
+                    self.select_row(*first, cx);
+                }
+            }
+            "end" => {
+                if let Some(last) = self.visible_rows().last() {
+                    self.select_row(*last, cx);
+                }
+            }
             "enter" => self.retry(cx),
             "pageup" | "pagedown" => {
                 let mut offset = self.body_scroll.offset();
@@ -777,17 +1057,13 @@ impl Reader {
                 self.folder_scroll.scroll_to_item(active + 1);
             }
             "up" => {
-                if let Some(i) = self.selected.and_then(|i| i.checked_sub(1)) {
-                    self.select_row(i, cx);
+                if self.selected.is_some() {
+                    self.step_row(false, cx);
                 }
             }
-            "down" => {
-                let next = self.selected.map_or(0, |i| i + 1);
-                if next < self.folder().rows().len() {
-                    self.select_row(next, cx);
-                } else {
-                    self.more(cx);
-                }
+            "down" => self.step_row(true, cx),
+            "delete" | "backspace" if !self.chosen().is_empty() => {
+                self.quick_move(outlook_web::FolderRole::Deleted, cx);
             }
             _ => {}
         }
@@ -882,6 +1158,10 @@ impl Reader {
                             .child(count.to_string()),
                     )
                 })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, _, cx| this.folder_menu(index, cx)),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| this.select_folder(index, cx)))
         });
 
@@ -938,6 +1218,11 @@ impl Reader {
             } else {
                 self.colors.surface
             }))
+            .when(self.menus.row.as_ref() == Some(&row.id), |d| {
+                d.border_1()
+                    .border_l_3()
+                    .border_color(rgb(self.colors.blue))
+            })
             .bg(rgb(if selected {
                 self.colors.wash
             } else {
@@ -1037,9 +1322,16 @@ impl Reader {
                             }),
                     ),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| this.row_menu(index, cx)),
+            )
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                if event.modifiers().control && this.config.is_none() && this.search.is_none() {
+                let choosing = this.config.is_none() && this.search.is_none();
+                if command(&event.modifiers()) && choosing {
                     this.toggle_row(index, cx);
+                } else if event.modifiers().shift && choosing {
+                    this.select_to(index, cx);
                 } else {
                     this.search = None;
                     this.select_row(index, cx)
@@ -1066,21 +1358,28 @@ impl Reader {
             return self.search_results(search, cx);
         }
         let folder = self.folder();
-        let count = folder.rows().len();
+        let visible = self.visible_rows();
+        let count = visible.len();
+        // A filter could otherwise read a whole folder to fill the list.
+        let paging = self.auto_page && (!self.unread_only || folder.rows().len() < FILTER_ROWS);
         let list = uniform_list(
             "conversations",
             count,
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                if this.auto_page
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let visible = this.visible_rows();
+                if paging
                     && this.model.pending.is_none()
-                    && range.end > 1
-                    && range.end.saturating_add(3) >= this.folder().rows().len()
+                    && (range.end > 1 || this.unread_only)
+                    && range.end.saturating_add(3) >= visible.len()
                     && this.mail().next_page().is_some()
                 {
                     this.more(cx);
                 }
-                range
-                    .map(|index| this.conversation_row(index, this.selected == Some(index), cx))
+                visible
+                    .get(range.start..range.end.min(visible.len()))
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|&index| this.conversation_row(index, this.selected == Some(index), cx))
                     .collect::<Vec<_>>()
             }),
         )
@@ -1093,12 +1392,41 @@ impl Reader {
                     .child(div().truncate().child(folder_name(folder)))
                     .when_some(folder.unread, |d, n| {
                         d.child(self.detail(format!("{n} unread")))
-                    }),
+                    })
+                    .child(
+                        div()
+                            .id("unread-only")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .text_sm()
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(rgb(self.colors.blue))
+                            .when(self.unread_only, |d| d.bg(rgb(self.colors.wash)))
+                            .child(if self.unread_only {
+                                "Show all"
+                            } else {
+                                "Unread only"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.unread_only = !this.unread_only;
+                                this.auto_page = true;
+                                this.list_scroll = UniformListScrollHandle::new();
+                                if let Some(index) = this.selected {
+                                    this.show_row(index);
+                                }
+                                cx.notify();
+                            })),
+                    ),
             )
             .when(count > 0, |d| d.child(list))
             .when(count == 0, |d| {
                 d.child(self.empty(if self.model.pending == Some(Action::More) {
                     "Loading conversations…"
+                } else if self.unread_only && !folder.rows().is_empty() {
+                    "No unread mail in the loaded messages"
                 } else if self.mail().next_page().is_some() {
                     "Folder unavailable · F5 to retry"
                 } else {
@@ -1106,8 +1434,8 @@ impl Reader {
                 }))
             })
             .when(
-                count > 0
-                    && (!self.auto_page || self.model.pending == Some(Action::More))
+                (count > 0 || self.unread_only)
+                    && (count == 0 || !paging || self.model.pending == Some(Action::More))
                     && self.mail().next_page().is_some(),
                 |d| {
                     d.child(
@@ -1134,6 +1462,7 @@ impl Reader {
 
 impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.load_formatted();
         self.panes.layout(window.viewport_size().width.into());
         self.compact = window.viewport_size().width < px(940.);
         if !self.compact {
@@ -1145,10 +1474,19 @@ impl Render for Reader {
             .flex_col()
             .bg(rgb(self.colors.surface))
             .text_color(rgb(self.colors.ink))
-            .font_family("Cantarell")
+            .font_family(FONT)
             .text_size(px(15.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .map(|d| {
+                #[cfg(target_os = "macos")]
+                let d = d.on_action(cx.listener(|this, _: &Quit, window, cx| {
+                    if this.allow_close(cx) {
+                        window.remove_window();
+                    }
+                }));
+                d
+            })
             .on_mouse_move(cx.listener(Self::drag_pane))
             .on_mouse_up(
                 MouseButton::Left,
@@ -1227,14 +1565,31 @@ impl Render for Reader {
                         ),
                 )
             })
+            .when(
+                self.account_menu && !self.confirm_sign_out && self.model.mail.is_some(),
+                |d| d.child(self.agent_bar(cx)),
+            )
             .when(self.composing(), |d| d.child(self.composition(cx)))
             .when(
                 self.model.mail.is_some() && !self.composing() && self.calendar.open,
                 |d| d.child(self.calendar_view(cx)),
             )
             .when(
-                self.model.mail.is_some() && !self.composing() && !self.calendar.open,
+                self.model.mail.is_some() && !self.composing() && self.overview.open,
+                |d| d.child(self.overview_view(cx)),
+            )
+            .when(
+                self.model.mail.is_some()
+                    && !self.composing()
+                    && !self.calendar.open
+                    && !self.overview.open,
                 |d| {
+                    if self.large_preview()
+                        && let Some(preview) = self.visible_preview()
+                    {
+                        let height = window.viewport_size().height.into();
+                        return d.child(self.preview_pane(preview, height, cx).min_h_0());
+                    }
                     d.child(
                         div()
                             .flex()
@@ -1398,7 +1753,11 @@ impl Render for Reader {
                                     .id("account")
                                     .cursor_pointer()
                                     .text_color(rgb(self.colors.blue))
-                                    .child("Account")
+                                    .child(if self.agents_on() {
+                                        "Account · AI access on"
+                                    } else {
+                                        "Account"
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm_sign_out = false;
                                         this.account_menu = !this.account_menu;
@@ -1408,6 +1767,7 @@ impl Render for Reader {
                         },
                     ),
             )
+            .child(self.page_layer())
     }
 }
 
@@ -1467,6 +1827,12 @@ impl Reader {
             .when(self.model.mail.is_some() && !self.composing(), |d| {
                 d.when(!self.writing(), |d| {
                     d.child(self.read_button(
+                        "toggle-overview",
+                        self.overview_button(),
+                        Self::toggle_overview,
+                        cx,
+                    ))
+                    .child(self.read_button(
                         "toggle-calendar",
                         if self.calendar.open {
                             "Mail"
@@ -1489,7 +1855,9 @@ impl Reader {
                         ))
                     })
                 })
-                .when(!self.calendar.open, |d| d.child(self.search_field(cx)))
+                .when(!self.calendar.open && !self.overview.open, |d| {
+                    d.child(self.search_field(cx))
+                })
             })
             .when(
                 self.compact && self.model.mail.is_some() && !self.composing(),

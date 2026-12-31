@@ -18,10 +18,7 @@ pub struct Instance {
 
 impl Instance {
     pub fn claim(activate: bool) -> io::Result<Option<Self>> {
-        let dir = env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or(io::ErrorKind::NotFound)?;
+        let dir = runtime_dir()?;
         Self::bind(&dir, activate)
     }
 
@@ -72,6 +69,31 @@ impl Instance {
         let mut message = [0; 16];
         matches!(self.socket.recv(&mut message), Ok(n) if &message[..n] == b"activate")
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn runtime_dir() -> io::Result<PathBuf> {
+    env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or(io::ErrorKind::NotFound.into())
+}
+
+/// macOS has no XDG runtime directory. TMPDIR can differ between Finder and
+/// terminal launches, so use a fixed private directory instead.
+#[cfg(target_os = "macos")]
+pub(crate) fn runtime_dir() -> io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or(io::ErrorKind::NotFound)?
+        .join("Library/Caches/rusty-outlook");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&dir)?;
+    Ok(dir)
 }
 
 impl Drop for Instance {

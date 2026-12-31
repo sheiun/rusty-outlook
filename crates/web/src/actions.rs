@@ -23,9 +23,27 @@ impl FolderRole {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MoveConversation {
-    pub conversation: ConversationId,
+    pub conversations: Vec<ConversationId>,
     pub destination: FolderId,
     pub role: FolderRole,
+}
+
+impl MoveConversation {
+    pub const LIMIT: usize = SetRead::LIMIT;
+
+    /// Whether every conversation is listed in the displayed folder once.
+    pub fn matches(&self, mail: &Mailbox) -> bool {
+        listed_once(&self.conversations, mail)
+    }
+}
+
+fn listed_once(ids: &[ConversationId], mail: &Mailbox) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    (1..=SetRead::LIMIT).contains(&ids.len())
+        && mail.active_folder().is_some_and(|folder| {
+            ids.iter()
+                .all(|id| folder.index_of(id).is_some() && seen.insert(id))
+        })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,13 +116,7 @@ impl SetRead {
         let Some(folder) = mail.active_folder() else {
             return false;
         };
-        let ids = self.conversations();
-        let mut seen = std::collections::HashSet::new();
-        if !(1..=Self::LIMIT).contains(&ids.len())
-            || ids
-                .iter()
-                .any(|id| folder.index_of(id).is_none() || !seen.insert(id))
-        {
+        if !listed_once(self.conversations(), mail) {
             return false;
         }
         match &self.scope {
@@ -133,7 +145,7 @@ impl<T: Transport> Service<T> {
         let source = mail.active_folder().ok_or(Error::Identity)?;
         if self.capabilities.lists != Access::Verified
             || source.id == change.destination
-            || source.index_of(&change.conversation).is_none()
+            || !change.matches(mail)
             || !change.role.destination()
             || mail.folder(&change.destination).is_none()
         {

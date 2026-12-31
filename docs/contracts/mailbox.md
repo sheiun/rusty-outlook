@@ -41,6 +41,14 @@ and the unique text, without requesting anything. Show an available parent
 sender, folder and local item delivery time. A metadata-only reply preserves
 the prior time. Order messages newest first when all have times. Otherwise
 retain their merge order. [Remote content is blocked](../adr/0003-remote-content.md).
+On macOS the pane then replaces the text with the
+[formatted message](../adr/0022-formatted-mail-in-system-web-view.md) once it has
+loaded and been measured. The text remains for drafts and after any failure.
+
+The same read returns voting options. Choosing one opens a reply to the sender,
+titled `option: topic`, with the option in Exchange property `Common/0x8524`.
+Saving reads that property back. A different or missing value blocks Send, and
+only Send submits the vote. A vote already sent in the conversation is marked.
 
 The [page tests](../../crates/core/tests/mailbox.rs),
 [item tests](../../crates/core/tests/thread.rs) and
@@ -54,6 +62,7 @@ The [page tests](../../crates/core/tests/mailbox.rs),
 | Partial body | A message with a cached body receives a metadata-only update. | Preserve the body. Handle explicit removal separately. |
 | Mixed batch | One item succeeds and another fails. | Keep the successful item and offer a retry for the failed item. |
 | Stale view | A slow Inbox response arrives after moving to Sent. | Keep the active Sent view selected and its contents intact. |
+| Deleted messages | A conversation also has messages in Deleted Items. | Leave them out of the pane, replies, AI help and `read_mail`, and say how many. Show brings them back for that conversation. Show all in Deleted Items, or when nothing else is left. |
 | Default opening behavior | A user opens an unread conversation. | Issue no mailbox mutation or receipt. Preserve the unread state. |
 | Remote content | HTML contains tracking images, scripts or styles. | Extract inert text, require confirmation for visible HTTPS links and fetch nothing on display. |
 
@@ -71,6 +80,9 @@ page only while idle. Pause automatic paging on error. Refresh the active
 view and selected conversation every 90 seconds while idle. Retain selection
 by conversation ID and keep scroll handles per folder. Treat missing folder
 counts as unknown and preserve counts from the named hierarchy.
+Every 60 seconds an idle session also reads the first Inbox page to announce
+new unread mail. See [ADR 0024](../adr/0024-new-mail-notifications.md). An
+unreachable identity check keeps the last view and publishes nothing new.
 An unsupported optional response cannot replace good data. Verify identity
 again before retaining the last snapshot.
 
@@ -115,7 +127,8 @@ existing path. Never open it automatically.
 
 Only the selected folder's copies participate. Offer named regular mail
 folders, Inbox, Archive and Deleted Items as destinations. Recheck source,
-target, role and names before dispatch. Confirm the move in the native UI.
+target, role and names before dispatch. Confirm the move in the
+native UI, or name the destination in the [context menu](../adr/0025-context-menus.md).
 Deleting moves mail to Deleted Items. Restore offers Inbox or another
 selected destination. There is no inference of the previous parent.
 Discard the cached thread and destination cursor on dispatch. Rebuild
@@ -159,6 +172,13 @@ cover migration, cursor history, mixed bodies, scope isolation, logical removal
 and aborted commits. [ADR 0002](../adr/0002-mailbox-cache-and-sync.md)
 limits this design to synthetic mail.
 
+## Several conversations
+
+Command or Control click, Shift click and Select all choose conversations in the shown
+list. Delete, Archive and Move send one request for all of them, limited to the shown
+folder. Rows disappear only after the service confirms them. Unread only filters loaded
+mail and keeps the open conversation.
+
 ## Remaining cases
 
 | Case | Input | Expected result |
@@ -173,14 +193,37 @@ Keep one working draft in the connected session. Ctrl+N starts or resumes
 it. Ctrl+R, Ctrl+Shift+R and Ctrl+Shift+F prepare a reply, reply all or
 forward for the first displayed message. The action under a message targets
 that specific item. Require readable body text. Keep the source item ID,
-normalize the subject to one line and quote the available history as text.
+normalize the subject to one line and quote the available history as text
+below a divider with the original From, Sent, To, Cc and Subject.
 Never select original files for upload. Show inherited server files for review.
+
+On macOS, a live response keeps the original in its own format instead. The editor
+holds only the typed text and shows the original below it. A save may change only
+that text. A changed original, picture or attachment blocks the draft. See
+[ADR 0023](../adr/0023-responses-keep-the-original-format.md).
 
 Use explicit address fields only. Prefer ReplyTo when present. Reply all adds
 original To and Cc addresses. Exclude the primary address and duplicates.
 Never derive an address from a display name or infer a Bcc recipient.
 Forward starts without recipients. Suggestions use addresses from loaded
 messages. Review all fields, especially aliases and missing addresses.
+
+Drag to select text in a field. Double-click selects a word and triple-click a
+line. Shift extends. Undo and Redo keep up to 500 steps for each field while it is
+open. Search and new calendar events use the same editor. A held shortcut such as Paste runs once for each press.
+
+New messages and responses start with the signature chosen for them in Outlook.
+Remove signature and Add signature change the open draft only.
+
+A formatted draft keeps bold, italic, underline and strikethrough. A pasted picture
+belongs to its place in the text: removing its name removes the file. Files can be
+dropped on the draft. See [ADR 0028](../adr/0028-formatting-and-placed-pictures.md).
+
+An AI answer or an agent's proposal never replaces an open draft and is never sent
+without the user's own Send. See [ADR 0029](../adr/0029-ai-help-and-agent-access.md).
+
+While turned on, an overview of new mail is made at 08:30 and 17:30. It changes nothing in
+the mailbox. See [ADR 0030](../adr/0030-planned-mail-overviews.md).
 
 Tab and Shift+Tab change fields. In offline demos Escape hides the draft. Edits and selected
 paths remain in memory until discard or session end. App-initiated close

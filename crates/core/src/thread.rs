@@ -26,6 +26,8 @@ pub struct MessageDetails {
     pub to: Option<Vec<Recipient>>,
     pub cc: Option<Vec<Recipient>>,
     pub attachments: Option<Vec<Attachment>>,
+    /// The meeting this message is about.
+    pub meeting: Option<crate::calendar::Meeting>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +72,9 @@ impl MessageDetails {
         }
         if update.attachments.is_some() {
             self.attachments = update.attachments;
+        }
+        if update.meeting.is_some() {
+            self.meeting = update.meeting;
         }
     }
 }
@@ -139,7 +144,7 @@ pub struct ConversationNode {
     pub items: Vec<ItemId>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Thread {
     nodes: Vec<ConversationNode>,
     pub sync_state: Option<String>,

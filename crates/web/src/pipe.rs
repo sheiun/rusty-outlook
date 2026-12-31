@@ -25,19 +25,16 @@ pub(super) struct Pipe {
 }
 
 impl Pipe {
-    pub fn launch(profile: Profile, cancelled: Arc<AtomicBool>, headless: bool) -> Result<Self> {
+    pub fn launch(
+        binary: &Path,
+        profile: Profile,
+        cancelled: Arc<AtomicBool>,
+        headless: bool,
+    ) -> Result<Self> {
         profile.ensure_idle()?;
         if cancelled.load(Ordering::Relaxed) {
             return Err(Error::Browser);
         }
-        let binary = [
-            "/usr/bin/google-chrome",
-            "/usr/bin/chromium",
-            "/usr/bin/chromium-browser",
-        ]
-        .into_iter()
-        .find(|path| Path::new(path).is_file())
-        .ok_or(Error::Browser)?;
         let (socket, child) = UnixStream::pair().map_err(|_| Error::Browser)?;
         socket
             .set_read_timeout(Some(Duration::from_millis(150)))
@@ -53,8 +50,8 @@ impl Pipe {
                 "-c",
                 r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#,
                 "rusty-outlook",
-                binary,
             ])
+            .arg(binary)
             .arg(format!(
                 "--user-data-dir={}",
                 profile.path.to_str().ok_or(Error::Profile)?
@@ -81,6 +78,7 @@ impl Pipe {
             #[cfg(test)]
             command.args([
                 "--password-store=basic",
+                "--use-mock-keychain",
                 "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
             ]);
         }

@@ -5,15 +5,29 @@ mod actions;
 mod attachments;
 mod auth;
 mod calendar;
-pub use attachments::{Transfer, TransferResult, safe_name};
+pub use attachments::{
+    Transfer, TransferResult, clear_opened, for_viewing, open_destination, openable, safe_name,
+    save_picture,
+};
 pub use calendar::{CalendarCommand, CalendarResult};
 mod compose;
+mod directory;
+mod reply;
+mod signature;
 pub use actions::{FolderRole, MoveConversation, ReadScope, SetFlag, SetRead};
 pub use compose::{DraftCommand, DraftResult, SavedDraft, Version};
+pub use directory::{Found, Lookup};
+pub use signature::{Signature, Signatures};
+mod bidi;
 mod browser;
+mod formatted;
 mod html;
-pub use html::{RichBlock, RichDocument, rich_document};
+pub use formatted::Formatted;
+pub use html::{
+    LINK, Page as FormattedPage, PageOptions, RichBlock, RichDocument, page, rich_document,
+};
 mod http;
+mod installed;
 mod labels;
 pub use labels::{LabelPolicy, SensitivityLabel};
 mod navigation;
@@ -184,6 +198,10 @@ trait Transport {
         Ok(None)
     }
 
+    fn signature(&mut self, _path: &str) -> Result<Value> {
+        Err(Error::ReadUnavailable)
+    }
+
     fn calendar(&mut self, _request: Value, _is_write: bool) -> Result<Value> {
         Err(Error::ReadUnavailable)
     }
@@ -282,7 +300,8 @@ impl<T: Transport> Service<T> {
             Read::Thread(..) => &mut self.capabilities.threads,
             Read::Items(..) => &mut self.capabilities.items,
             Read::Counts(..) => &mut self.capabilities.counts,
-            Read::Startup => return Err(Error::Protocol),
+            // Formatting is optional. A refusal must not end the session.
+            Read::Startup | Read::Formatted(..) => return Err(Error::Protocol),
         };
         if *access == Access::Unavailable {
             return Err(Error::ReadUnavailable);

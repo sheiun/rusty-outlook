@@ -16,6 +16,8 @@ pub(super) enum Read<'a> {
     Page(&'a FolderId, &'a Position),
     Thread(&'a ConversationId, Option<&'a str>),
     Items(&'a [ItemId]),
+    /// The same messages with formatted bodies, for display only.
+    Formatted(&'a [ItemId]),
 }
 
 pub(crate) mod compose;
@@ -47,12 +49,12 @@ impl Read<'_> {
                     "ReturnParentFolder":true,"Traversal":"Deep"
                 }),
             ),
-            Self::Items(ids) => (
+            Self::Items(ids) | Self::Formatted(ids) => (
                 "GetItem",
                 "V2017_08_18",
                 json!({
                     "__type":"GetItemRequest:#Exchange","ShapeName":"ItemNormalizedBody",
-                    "ItemShape":item_shape(),
+                    "ItemShape":if matches!(self, Self::Formatted(_)) { formatted_shape() } else { item_shape() },
                     "ItemIds":ids.iter().map(|id|json!({"__type":"ItemId:#Exchange","Id":id.as_str()})).collect::<Vec<_>>()
                 }),
             ),
@@ -114,24 +116,38 @@ impl crate::MoveConversation {
             "V2018_01_08",
             json!({
                 "__type":"ApplyConversationActionRequest:#Exchange",
-                "ConversationActions":[{
+                "ConversationActions":self.conversations.iter().map(|id| json!({
                     "__type":"ConversationAction:#Exchange",
                     "Action":"Move",
-                    "ConversationId":{"__type":"ItemId:#Exchange","Id":self.conversation.as_str()},
+                    "ConversationId":{"__type":"ItemId:#Exchange","Id":id.as_str()},
                     "ContextFolderId":folder(source),
                     "DestinationFolderId":folder(&self.destination)
-                }],
+                })).collect::<Vec<_>>(),
                 "ReturnMovedItemIds":true
             }),
         )
     }
 
     pub(crate) fn validate_result(&self, data: &Value) -> Result<()> {
-        if single(data)?["__type"] != "ApplyConversationActionResponseMessage:#Exchange" {
-            return Err(Error::Protocol);
-        }
-        Ok(())
+        applied(data, self.conversations.len())
     }
+}
+
+/// Every conversation has its own result. Anything less is unconfirmed.
+fn applied(data: &Value, expected: usize) -> Result<()> {
+    let results = array(&data["Body"]["ResponseMessages"]["Items"])?;
+    let mut incomplete = results.len() != expected;
+    for result in results {
+        match success(result) {
+            Err(e @ (Error::AccessDenied | Error::Expired)) => return Err(e),
+            Ok(v) if v["__type"] == "ApplyConversationActionResponseMessage:#Exchange" => {}
+            _ => incomplete = true,
+        }
+    }
+    if incomplete {
+        return Err(Error::WriteUnconfirmed);
+    }
+    Ok(())
 }
 
 impl crate::SetFlag {
@@ -172,6 +188,19 @@ fn item_shape() -> Value {
         "BlockContentFromUnknownSenders":true,
         "BlockExternalImagesIfSenderUntrusted":true,"FilterHtmlContent":true,
         "MaximumBodySize":262144,"ExcludeBindForInlineAttachments":true})
+}
+
+fn formatted_shape() -> Value {
+    let mut shape = item_shape();
+    for key in ["BodyType", "UniqueBodyType", "NormalizedBodyType"] {
+        shape[key] = json!("HTML");
+    }
+    shape["AdditionalProperties"] = json!(
+        ["UniqueBody", "VotingInformation"]
+            .map(|key| json!({"__type":"PropertyUri:#Exchange","FieldURI":key}))
+    );
+    shape["MaximumBodySize"] = json!(crate::html::MAX_FORMATTED);
+    shape
 }
 
 fn paging(position: &Position) -> Value {
@@ -591,6 +620,74 @@ pub(super) fn thread(
     Ok(messages)
 }
 
+pub(super) fn formatted(
+    data: &Value,
+    conversation: &ConversationId,
+    requested: &[ItemId],
+) -> Result<Vec<crate::formatted::Formatted>> {
+    let mut found: Vec<crate::formatted::Formatted> = Vec::new();
+    for response in array(&data["Body"]["ResponseMessages"]["Items"])? {
+        if success(response).is_err() {
+            continue;
+        }
+        for item in array(&response["Items"])? {
+            let key = id::<ItemId>(&item["ItemId"])?;
+            if !requested.contains(&key)
+                || found.iter().any(|f| f.id == key)
+                || id::<ConversationId>(&item["ConversationId"])? != *conversation
+            {
+                return Err(Error::Identity);
+            }
+            if !is_mail(required(&item["__type"])?) || protected(item) {
+                continue;
+            }
+            let body = |name: &str| {
+                let body = &item[name];
+                (body["BodyType"] == "HTML" && body["IsTruncated"] != true)
+                    .then(|| body["Value"].as_str())
+                    .flatten()
+                    .filter(|html| !html.trim().is_empty())
+                    .map(String::from)
+            };
+            let (unique, full) = (body("UniqueBody"), body("NormalizedBody"));
+            let voting = &item["VotingInformation"];
+            let options: Vec<String> = voting["UserOptions"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .filter_map(|option| option["DisplayName"].as_str())
+                .filter(|name| !name.trim().is_empty() && name.chars().count() <= 128)
+                .take(32)
+                .map(String::from)
+                .collect();
+            let vote = voting["VotingResponse"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if unique.is_none() && full.is_none() && options.is_empty() && vote.is_none() {
+                continue;
+            }
+            let files = item["Attachments"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let files = files.iter().take(100).filter_map(|a| {
+                (a["__type"] == "FileAttachment:#Exchange").then_some(())?;
+                Some(crate::formatted::Embedded {
+                    id: id(&a["AttachmentId"]).ok()?,
+                    content_id: a["ContentId"].as_str().map(String::from),
+                    name: a["Name"].as_str().unwrap_or_default().into(),
+                    size: a["Size"].as_u64(),
+                })
+            });
+            let mut message = crate::formatted::Formatted::new(key, unique, full, files.collect());
+            message.options = options;
+            message.vote = vote;
+            found.push(message);
+        }
+    }
+    Ok(found)
+}
+
 fn protected(value: &Value) -> bool {
     [
         "IsRightsManaged",
@@ -621,6 +718,7 @@ pub(crate) fn details(item: &Value) -> outlook_core::MessageDetails {
     outlook_core::MessageDetails {
         is_read: item["IsRead"].as_bool(),
         is_draft: item["IsDraft"].as_bool(),
+        meeting: meeting(item),
         from: item["From"]["Mailbox"]["EmailAddress"]
             .as_str()
             .map(String::from),
@@ -647,13 +745,76 @@ pub(crate) fn details(item: &Value) -> outlook_core::MessageDetails {
     }
 }
 
+/// Meeting messages read like other mail. The provider names their types
+/// with and without a suffix, depending on the requested version.
+pub(crate) fn is_mail(kind: &str) -> bool {
+    kind == "Message:#Exchange" || meeting_type(kind).is_some()
+}
+
+fn meeting_type(kind: &str) -> Option<&str> {
+    let kind = kind.strip_suffix(":#Exchange")?;
+    let kind = kind.strip_suffix("MessageType").unwrap_or(kind);
+    matches!(
+        kind,
+        "MeetingRequest" | "MeetingCancellation" | "MeetingResponse"
+    )
+    .then_some(kind)
+}
+
+pub(crate) fn answer(value: &Value) -> outlook_core::calendar::EventResponse {
+    use outlook_core::calendar::EventResponse as R;
+    match value.as_str() {
+        Some("Organizer") => R::Organizer,
+        Some("Tentative") => R::Tentative,
+        Some("Accept") => R::Accept,
+        Some("Decline") => R::Decline,
+        Some("NoResponseReceived") => R::NoResponseReceived,
+        _ => R::Unknown,
+    }
+}
+
+pub(crate) fn place(item: &Value) -> Option<String> {
+    item["Location"]["DisplayName"]
+        .as_str()
+        .or_else(|| item["Locations"][0]["DisplayName"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn meeting(item: &Value) -> Option<outlook_core::calendar::Meeting> {
+    use outlook_core::calendar::MeetingKind;
+    let kind = match meeting_type(item["__type"].as_str()?)? {
+        "MeetingRequest" => MeetingKind::Request,
+        "MeetingCancellation" => MeetingKind::Cancelled,
+        _ => MeetingKind::Answer(answer(&item["ResponseType"])),
+    };
+    let time = |key: &str| {
+        let text = item[key].as_str()?;
+        text.parse::<Timestamp>().ok()?;
+        Some(text.to_owned())
+    };
+    Some(outlook_core::calendar::Meeting {
+        kind,
+        start: time("Start")?,
+        end: time("End")?,
+        all_day: item["IsAllDayEvent"] == true,
+        recurring: item["IsRecurring"] == true || item["CalendarItemType"] == "RecurringMaster",
+        location: place(item),
+        organizer: sender(&item["Organizer"]),
+        is_organizer: item["IsOrganizer"] == true,
+        response: answer(&item["ResponseType"]),
+        event: id(&item["AssociatedCalendarItemId"]).ok(),
+    })
+}
+
 fn append_item(messages: &mut Messages, item: &Value, requested: &ConversationId) -> Result<()> {
     if !item["ConversationId"].is_null()
         && id::<ConversationId>(&item["ConversationId"])? != *requested
     {
         return Err(Error::Identity);
     }
-    if required(&item["__type"])? != "Message:#Exchange" || protected(item) {
+    if !is_mail(required(&item["__type"])?) || protected(item) {
         messages.unsupported += 1;
         if !item["ItemId"].is_null() {
             messages.withheld.push(id(&item["ItemId"])?);
@@ -774,7 +935,7 @@ pub(super) fn check_target(
     let [item] = array(&single(data)?["Items"])? else {
         return Err(Error::Protocol);
     };
-    if item["__type"] != "Message:#Exchange"
+    if !item["__type"].as_str().is_some_and(is_mail)
         || protected(item)
         || id::<ItemId>(&item["ItemId"])? != *key
         || id::<FolderId>(&item["ParentFolderId"])? != *folder

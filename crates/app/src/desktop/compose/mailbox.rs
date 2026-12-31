@@ -1,5 +1,6 @@
 use super::*;
 use outlook_web::{DraftCommand as Command, DraftResult as Result, FolderRole, SavedDraft};
+use pictures::Step;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -17,13 +18,22 @@ pub(super) struct State {
 impl Composer {
     fn content(&self) -> Draft {
         let [to, cc, bcc, subject, body] = self.fields.each_ref().map(|f| f.text.clone());
+        let looks = if self.formatted {
+            self.fields[BODY].looks().clone()
+        } else {
+            Default::default()
+        };
         Draft {
+            looks,
             reference: self.reference.clone(),
             to,
             cc,
             bcc,
             subject,
             body,
+            vote: self.vote.clone(),
+            formatted: self.formatted,
+            signature: self.signature.clone(),
         }
     }
 
@@ -32,6 +42,7 @@ impl Composer {
             && self.clean()
             && !self.state.blocked
             && !self.discard
+            && !self.lost_picture()
             && self.state.inherited.is_empty()
             && !self.picking
     }
@@ -39,7 +50,29 @@ impl Composer {
     fn clean(&self) -> bool {
         self.state.saved.is_some()
             && self.state.clean == self.state.revision
-            && self.files.is_empty()
+            && self.next_file().is_none()
+    }
+
+    /// The next change to the stored files. Pictures follow the text.
+    fn next_file(&self) -> Option<Step> {
+        if let Some(path) = self.files.first() {
+            return Some(Step::Add(path.clone()));
+        }
+        let saved = self.state.saved.as_ref().filter(|_| self.formatted)?;
+        pictures::next_step(&self.placed(), &saved.attachments, &self.pictures)
+    }
+
+    /// The text names a picture that is neither stored nor on this computer.
+    fn lost_picture(&self) -> bool {
+        self.state.saved.as_ref().is_some_and(|saved| {
+            self.placed().iter().any(|name| {
+                !self.pictures.contains_key(*name)
+                    && !saved
+                        .attachments
+                        .iter()
+                        .any(|a| a.inline && a.name == *name)
+            })
+        })
     }
 
     pub(super) fn may_close(&self) -> bool {
@@ -48,7 +81,7 @@ impl Composer {
 }
 
 impl Reader {
-    fn cloud_drafts(&self) -> bool {
+    pub(in crate::desktop) fn cloud_drafts(&self) -> bool {
         self.config.is_none()
             && !self.model.mode.startup_page
             && self.model.mode.access.lists == Access::Verified
@@ -85,15 +118,24 @@ impl Reader {
             .text_color(rgb(self.colors.blue))
             .child("Edit draft")
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(conv) = this.selected_id()
-                    && this.composer.is_none()
-                {
-                    this.request(Action::Draft(Arc::new(Command::Open(conv, id.clone()))), cx);
-                }
+                this.open_draft(id.clone(), cx);
             }))
     }
 
-    pub(super) fn changed(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::desktop) fn open_draft(
+        &mut self,
+        id: outlook_core::ItemId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(conversation) = self.selected_id()
+            && self.composer.is_none()
+        {
+            let command = Command::Open(conversation, id);
+            self.request(Action::Draft(Arc::new(command)), cx);
+        }
+    }
+
+    pub(in crate::desktop) fn changed(&mut self, cx: &mut Context<Self>) {
         let cloud = self.cloud_drafts();
         let Some(d) = self.composer.as_mut() else {
             return;
@@ -138,7 +180,12 @@ impl Reader {
             cx.notify();
             return;
         }
-        if draft == Draft::default() && d.state.saved.is_none() && d.files.is_empty() {
+        let typed = Draft {
+            formatted: false,
+            signature: None,
+            ..draft.clone()
+        };
+        if typed == Draft::default() && d.state.saved.is_none() && d.files.is_empty() {
             return;
         }
         d.state.saving = Some(d.state.revision);
@@ -208,8 +255,16 @@ impl Reader {
                     .as_ref()
                     .and_then(|p| p.default_label_id.clone());
                 let mut d = Composer::new(saved.draft.clone(), self.mail(), default_label);
+                d.original = saved.original().map(Into::into);
+                let signatures = &self.model.mode.signatures;
+                d.available = if d.original.is_some() {
+                    signatures.reply.clone()
+                } else {
+                    signatures.new.clone()
+                };
                 d.state.saved = Some(saved);
                 self.composer = Some(Box::new(d));
+                self.reset_original();
                 refresh = false;
             }
             Result::Sent | Result::Discarded => {
@@ -226,19 +281,33 @@ impl Reader {
                         d.state.inherited = saved
                             .attachments
                             .iter()
+                            .filter(|a| !(saved.draft.formatted && a.inline))
                             .filter_map(|a| a.id.clone())
                             .collect();
+                    }
+                    let original = saved.original();
+                    if d.original.as_deref() != original.as_deref() {
+                        d.original = original.map(Into::into);
                     }
                     d.state.saved = Some(saved);
                     d.state.clean = d.state.saving.take().unwrap_or(d.state.revision);
                     d.state.status = None;
                     if d.state.clean != d.state.revision {
                         self.changed(cx);
-                    } else if !d.files.is_empty() {
+                    } else if d.next_file().is_some() {
                         self.upload_next(cx);
                         refresh = false;
                     }
                 }
+            }
+            Result::TextOnly => {
+                if let Some(d) = self.composer.as_mut() {
+                    d.state.saving = None;
+                    d.use_text();
+                }
+                self.changed(cx);
+                self.model.status = "This message is too large to keep its format. Quoted as text.";
+                refresh = false;
             }
             _ => {
                 let sent = matches!(&*command, Command::Send(..) | Command::CheckSent(_));
@@ -279,7 +348,7 @@ impl Reader {
         cx.notify();
     }
 
-    pub(super) fn frozen(&self) -> bool {
+    pub(in crate::desktop) fn frozen(&self) -> bool {
         matches!(self.model.pending, Some(Action::Transfer(_)))
             || self.composer.as_ref().is_some_and(|d| d.state.blocked)
             || matches!(&self.model.pending,Some(Action::Draft(command)) if !matches!(&**command,Command::Save(..)))
@@ -367,7 +436,9 @@ impl Reader {
             status
         } else if !d.state.inherited.is_empty() {
             "Outlook added files from the original message. Review and remove them before sending."
-        } else if !d.files.is_empty() {
+        } else if d.lost_picture() {
+            "A picture in this draft is missing. Delete its name from the text."
+        } else if d.next_file().is_some() {
             "Waiting to upload"
         } else if d.clean() && policy.is_none() {
             "Saved to Drafts · Choose a sensitivity label and send in Outlook"
@@ -389,7 +460,7 @@ impl Reader {
             .gap_3()
             .text_sm()
             .when(active && !pending && !d.state.blocked, |bar| {
-                if !d.files.is_empty() {
+                if d.next_file().is_some() {
                     bar.child(self.read_button("upload","Upload files",Self::upload_next,cx))
                 } else if can_send {
                     bar.child(self.read_button("send", "Send", Self::send_draft, cx))
@@ -430,7 +501,7 @@ impl Reader {
             )
     }
 
-    pub(super) fn hide_draft(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::desktop) fn hide_draft(&mut self, cx: &mut Context<Self>) {
         if self.writing() {
             return;
         }
@@ -467,19 +538,23 @@ impl Reader {
 use outlook_web::{Transfer, TransferResult};
 
 impl Reader {
-    pub(super) fn upload_next(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::desktop) fn upload_next(&mut self, cx: &mut Context<Self>) {
         if !self.cloud_drafts() || self.writing() || self.frozen() {
             return;
         }
         let Some(d) = self.composer.as_mut() else {
             return;
         };
-        let Some(path) = d.files.first() else { return };
+        let Some(step) = d.next_file() else { return };
         if d.state.saved.is_none() || d.state.revision != d.state.clean {
             self.save_draft(cx);
             return;
         }
-        let task = Transfer::Upload(d.state.saved.as_ref().unwrap().clone(), path.clone());
+        let saved = d.state.saved.as_ref().unwrap().clone();
+        let task = match step {
+            Step::Add(path) => Transfer::Upload(saved, path),
+            Step::Drop(id) => Transfer::Remove(saved, id),
+        };
         self.request(Action::Transfer(Arc::new(task)), cx);
     }
 
@@ -499,7 +574,13 @@ impl Reader {
         let uncertain = matches!(result, TransferResult::Uncertain);
         let changed = matches!(result, TransferResult::Changed(_));
         let status = match result {
-            TransferResult::Downloaded => "Attachment saved",
+            TransferResult::Downloaded => match &*task {
+                Transfer::Download(conversation, .., path) if outlook_web::for_viewing(path) => {
+                    self.start_preview(conversation.clone(), path.clone(), preview::Size::Pane, cx);
+                    "Attachment downloaded"
+                }
+                _ => "Attachment saved",
+            },
             TransferResult::Changed(saved) => {
                 if let Some(d) = self.composer.as_mut() {
                     if let Transfer::Upload(_, path) = &*task {
@@ -543,7 +624,13 @@ impl Reader {
         let d = self.composer.as_ref().unwrap();
         let mut rows = div().id("uploaded").max_h(px(76.)).overflow_y_scroll();
         if let Some(saved) = &d.state.saved {
-            for (i, file) in saved.attachments.iter().enumerate() {
+            let shown = |file: &outlook_core::Attachment| !(saved.draft.formatted && file.inline);
+            for (i, file) in saved
+                .attachments
+                .iter()
+                .enumerate()
+                .filter(|(_, file)| shown(file))
+            {
                 let Some(id) = file.id.clone() else {
                     continue;
                 };

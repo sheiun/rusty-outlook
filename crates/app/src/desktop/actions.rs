@@ -5,7 +5,7 @@ use outlook_core::FlagStatus;
 use outlook_web::{FolderRole, MoveConversation, ReadScope, SetFlag, SetRead};
 
 pub(super) struct MoveMenu {
-    pub(super) conversation: ConversationId,
+    pub(super) conversations: Vec<ConversationId>,
     destination: Option<FolderId>,
 }
 
@@ -14,10 +14,14 @@ impl Reader {
         matches!(
             self.model.pending,
             Some(Action::Write(_) | Action::Draft(_) | Action::Transfer(_))
+        ) || matches!(
+            &self.model.pending,
+            Some(Action::Calendar(command))
+                if !matches!(**command, outlook_web::CalendarCommand::LoadRange { .. })
         )
     }
 
-    fn can_change_read_state(&self) -> bool {
+    pub(super) fn can_change_read_state(&self) -> bool {
         self.config.is_none()
             && !self.model.mode.startup_page
             && self.model.mode.access.lists == Access::Verified
@@ -32,7 +36,21 @@ impl Reader {
         self.mark(ReadScope::Conversations(ids), read, cx);
     }
 
-    fn mark_message(&mut self, item: outlook_core::ItemId, read: bool, cx: &mut Context<Self>) {
+    pub(super) fn mark_conversation(
+        &mut self,
+        id: ConversationId,
+        read: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.mark(ReadScope::Conversations(vec![id]), read, cx);
+    }
+
+    pub(super) fn mark_message(
+        &mut self,
+        item: outlook_core::ItemId,
+        read: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(id) = self.selected_id() {
             self.mark(ReadScope::Message(id, item), read, cx);
         }
@@ -57,6 +75,12 @@ impl Reader {
         };
         let id = row.id.clone();
         self.cancel(cx);
+        // The open conversation belongs to the selection that starts here.
+        if self.batch.is_empty()
+            && let Some(open) = self.selected_id().filter(|open| *open != id)
+        {
+            self.batch.push(open);
+        }
         self.review_link = None;
         self.move_menu = None;
         if let Some(index) = self.batch.iter().position(|i| i == &id) {
@@ -81,14 +105,61 @@ impl Reader {
             .gap_4()
             .child(format!("{n} selected in {}", folder_name(self.folder())))
             .child(self.detail(format!(
-                "Ctrl+click to select up to {} conversations",
+                "{}+click or Shift+click to select up to {} conversations",
+                if cfg!(target_os = "macos") {
+                    "Cmd"
+                } else {
+                    "Ctrl"
+                },
                 SetRead::LIMIT
             )))
+            .when(self.writing(), |d| d.child("Updating…"))
             .when(self.model.pending.is_none(), |d| {
+                let moves = self.can_move();
                 d.child(
                     line()
                         .gap_3()
                         .flex_wrap()
+                        .justify_center()
+                        .when(
+                            moves && self.other_folder(FolderRole::Deleted).is_some(),
+                            |d| {
+                                d.child(self.read_button(
+                                    "batch-delete",
+                                    "Delete",
+                                    |this, cx| this.quick_move(FolderRole::Deleted, cx),
+                                    cx,
+                                ))
+                            },
+                        )
+                        .when(
+                            moves && self.other_folder(FolderRole::Archive).is_some(),
+                            |d| {
+                                d.child(self.read_button(
+                                    "batch-archive",
+                                    "Archive",
+                                    |this, cx| this.quick_move(FolderRole::Archive, cx),
+                                    cx,
+                                ))
+                            },
+                        )
+                        .when(moves, |d| {
+                            d.child(self.read_button(
+                                "batch-move",
+                                "Move…",
+                                |this, cx| {
+                                    this.move_menu = match this.move_menu {
+                                        Some(_) => None,
+                                        None => Some(MoveMenu {
+                                            conversations: this.batch.clone(),
+                                            destination: None,
+                                        }),
+                                    };
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                        })
                         .child(self.read_button(
                             "batch-read",
                             "Mark read",
@@ -113,6 +184,9 @@ impl Reader {
                         ),
                 )
             })
+            .when_some(self.move_menu.as_ref(), |d, menu| {
+                d.child(self.move_picker(menu, cx).w(px(420.)).rounded_md())
+            })
     }
 
     pub(super) fn auto_mark(&mut self, cx: &mut Context<Self>) {
@@ -129,7 +203,7 @@ impl Reader {
         let Some(item) = self
             .mail()
             .thread(&id)
-            .and_then(|thread| thread.items().first())
+            .and_then(|thread| self.shown_items(thread).first().copied())
         else {
             return;
         };
@@ -145,45 +219,164 @@ impl Reader {
     }
 
     fn set_flag(&mut self, status: FlagStatus, cx: &mut Context<Self>) {
-        if self.model.pending.is_some() || !self.can_change_read_state() {
-            return;
-        }
         if let Some(conversation) = self.selected_id() {
-            self.request(
-                Action::Write(Mutation::SetFlag(SetFlag {
-                    conversation,
-                    status,
-                })),
-                cx,
-            );
+            self.flag_conversation(conversation, status, cx);
         }
     }
 
-    fn quick_move(&mut self, role: FolderRole, cx: &mut Context<Self>) {
-        if self.model.pending.is_some() || !self.can_change_read_state() {
+    pub(super) fn flag_conversation(
+        &mut self,
+        conversation: ConversationId,
+        status: FlagStatus,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.pending.is_some()
+            || !self.can_change_read_state()
+            || self.folder().index_of(&conversation).is_none()
+        {
             return;
         }
-        let Some(conversation) = self.selected_id() else {
-            return;
-        };
-        let Some(destination) = self
-            .model
+        self.request(
+            Action::Write(Mutation::SetFlag(SetFlag {
+                conversation,
+                status,
+            })),
+            cx,
+        );
+    }
+
+    /// The only folder with this role, unless it is the displayed one.
+    pub(super) fn other_folder(&self, role: FolderRole) -> Option<FolderId> {
+        self.model
             .mode
             .roles
             .iter()
             .find_map(|(id, r)| (*r == role && *id != self.folder().id).then(|| id.clone()))
-        else {
-            return;
+    }
+
+    pub(super) fn can_move(&self) -> bool {
+        self.model
+            .mode
+            .roles
+            .get(&self.folder().id)
+            .is_some_and(|r| !matches!(r, FolderRole::Other | FolderRole::Drafts))
+    }
+
+    /// The selected conversations, or the open one.
+    pub(super) fn chosen(&self) -> Vec<ConversationId> {
+        if self.batch.is_empty() {
+            self.selected_id().into_iter().collect()
+        } else {
+            self.batch.clone()
+        }
+    }
+
+    pub(super) fn move_conversations(
+        &mut self,
+        conversations: Vec<ConversationId>,
+        destination: FolderId,
+        role: FolderRole,
+        cx: &mut Context<Self>,
+    ) {
+        let change = MoveConversation {
+            conversations,
+            destination,
+            role,
         };
+        if self.model.pending.is_some()
+            || !self.can_change_read_state()
+            || !change.matches(self.mail())
+        {
+            return;
+        }
         self.move_menu = None;
-        self.request(
-            Action::Write(Mutation::Move(MoveConversation {
-                conversation,
-                destination,
-                role,
-            })),
-            cx,
-        );
+        self.next_open = self.neighbour(&change.conversations);
+        self.request(Action::Write(Mutation::Move(change)), cx);
+    }
+
+    /// The conversation to open once these have left the list, when one of
+    /// them is open now.
+    fn neighbour(&self, leaving: &[ConversationId]) -> Option<ConversationId> {
+        let rows = self.folder().rows();
+        let open = self.selected.filter(|i| leaving.contains(&rows[*i].id))?;
+        let visible = self.visible_rows();
+        let stays = |i: &&usize| !leaving.contains(&rows[**i].id);
+        visible
+            .iter()
+            .filter(|i| **i > open)
+            .find(stays)
+            .or_else(|| visible.iter().rev().filter(|i| **i < open).find(stays))
+            .map(|i| rows[*i].id.clone())
+    }
+
+    pub(super) fn quick_move(&mut self, role: FolderRole, cx: &mut Context<Self>) {
+        if self.can_move()
+            && let Some(destination) = self.other_folder(role)
+        {
+            self.move_conversations(self.chosen(), destination, role, cx);
+        }
+    }
+
+    /// Rows the list shows. A filter keeps the open and selected ones.
+    pub(super) fn visible_rows(&self) -> Vec<usize> {
+        let rows = self.folder().rows();
+        (0..rows.len())
+            .filter(|i| {
+                !self.unread_only
+                    || rows[*i].unread.is_unread_in_folder()
+                    || self.selected == Some(*i)
+                    || self.batch.contains(&rows[*i].id)
+            })
+            .collect()
+    }
+
+    pub(super) fn select_visible(&mut self, cx: &mut Context<Self>) {
+        if !self.can_change_read_state() || self.writing() {
+            return;
+        }
+        let rows = self.folder().rows();
+        self.batch = self
+            .visible_rows()
+            .into_iter()
+            .take(SetRead::LIMIT)
+            .map(|i| rows[i].id.clone())
+            .collect();
+        self.selected = None;
+        self.move_menu = None;
+        self.review_link = None;
+        cx.notify();
+    }
+
+    /// Extends the selection from the open row or the last selected one.
+    pub(super) fn select_to(&mut self, index: usize, cx: &mut Context<Self>) {
+        let from = self.selected.or_else(|| {
+            let last = self.batch.last()?;
+            self.folder().index_of(last)
+        });
+        let (Some(from), true) = (from, self.can_change_read_state() && !self.writing()) else {
+            return self.select_row(index, cx);
+        };
+        let visible = self.visible_rows();
+        let at = |row: usize| visible.iter().position(|i| *i == row);
+        let (Some(from), Some(to)) = (at(from), at(index)) else {
+            return self.select_row(index, cx);
+        };
+        self.cancel(cx);
+        let rows = self.folder().rows();
+        let id = |i: &usize| rows[*i].id.clone();
+        // The starting row stays last, so another Shift+click starts there.
+        let mut batch: Vec<_> = if from <= to {
+            visible[from..=to].iter().map(id).rev().collect()
+        } else {
+            visible[to..=from].iter().map(id).collect()
+        };
+        let excess = batch.len().saturating_sub(SetRead::LIMIT);
+        batch.drain(..excess);
+        self.batch = batch;
+        self.selected = None;
+        self.move_menu = None;
+        self.review_link = None;
+        cx.notify();
     }
 
     pub(super) fn toolbar(&self, cx: &mut Context<Self>) -> Div {
@@ -193,26 +386,9 @@ impl Reader {
         let row = &self.folder().rows()[index];
         let unread = row.unread.is_unread_in_folder();
         let flag = row.flag;
-        let can_move = self
-            .model
-            .mode
-            .roles
-            .get(&self.folder().id)
-            .is_some_and(|r| !matches!(r, FolderRole::Other | FolderRole::Drafts));
-        let has_archive = can_move
-            && self
-                .model
-                .mode
-                .roles
-                .iter()
-                .any(|(id, r)| *r == FolderRole::Archive && *id != self.folder().id);
-        let has_deleted = can_move
-            && self
-                .model
-                .mode
-                .roles
-                .iter()
-                .any(|(id, r)| *r == FolderRole::Deleted && *id != self.folder().id);
+        let can_move = self.can_move();
+        let has_archive = can_move && self.other_folder(FolderRole::Archive).is_some();
+        let has_deleted = can_move && self.other_folder(FolderRole::Deleted).is_some();
         line()
             .px_5()
             .min_h_10()
@@ -323,8 +499,8 @@ impl Reader {
                             this.move_menu = if this.move_menu.is_some() {
                                 None
                             } else {
-                                this.selected_id().map(|conversation| MoveMenu {
-                                    conversation,
+                                this.selected_id().map(|id| MoveMenu {
+                                    conversations: vec![id],
                                     destination: None,
                                 })
                             };
@@ -333,6 +509,13 @@ impl Reader {
                 )
             })
             .when(self.writing(), |d| d.child("Updating…"))
+    }
+
+    pub(super) fn can_mark_message(&self, item: &Item) -> bool {
+        self.can_change_read_state()
+            && self.model.mode.access.items != Access::Unavailable
+            && item.details.is_draft == Some(false)
+            && item.folder.as_ref() == Some(&self.folder().id)
     }
 
     pub(super) fn message_action(&self, index: usize, item: &Item, cx: &mut Context<Self>) -> Div {
@@ -347,11 +530,7 @@ impl Reader {
                 d.child(div().text_color(rgb(self.colors.blue)).child("Unread"))
             })
             .when(
-                self.can_change_read_state()
-                    && self.model.pending.is_none()
-                    && self.model.mode.access.items != Access::Unavailable
-                    && item.details.is_draft == Some(false)
-                    && item.folder.as_ref() == Some(&self.folder().id),
+                self.model.pending.is_none() && self.can_mark_message(item),
                 |d| {
                     d.child(
                         div()
@@ -393,12 +572,18 @@ impl Reader {
                 return panel;
             };
             let change = MoveConversation {
-                conversation: menu.conversation.clone(),
+                conversations: menu.conversations.clone(),
                 destination: id.clone(),
                 role,
             };
+            let n = change.conversations.len();
             let label = format!(
-                "Move this conversation from {} to {}?",
+                "Move {} from {} to {}?",
+                if n == 1 {
+                    "this conversation".into()
+                } else {
+                    format!("{n} conversations")
+                },
                 folder_name(self.folder()),
                 folder_name(folder)
             );
@@ -413,14 +598,17 @@ impl Reader {
                                 .cursor_pointer()
                                 .text_color(rgb(self.colors.blue))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("Move conversation")
+                                .child(if n == 1 {
+                                    "Move conversation"
+                                } else {
+                                    "Move conversations"
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.model.pending.is_none()
-                                        && this.selected_id().as_ref() == Some(&change.conversation)
-                                    {
-                                        this.move_menu = None;
-                                        this.request(
-                                            Action::Write(Mutation::Move(change.clone())),
+                                    if this.chosen() == change.conversations {
+                                        this.move_conversations(
+                                            change.conversations.clone(),
+                                            change.destination.clone(),
+                                            change.role,
                                             cx,
                                         );
                                     }

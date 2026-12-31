@@ -1,18 +1,21 @@
-//! Ephemeral Chromium helper used solely for interactive Microsoft sign-in
+//! Ephemeral browser helper used solely for interactive Microsoft sign-in
 //! and MFA under ADR 0016. Captures the OAuth2 PKCE callback URL and Entra
-//! session cookies over CDP, then immediately closes Chromium and deletes the
-//! temporary profile directory.
+//! session cookies, then immediately closes the browser and deletes the
+//! temporary profile directory. Chromium is driven here over CDP; the
+//! Firefox family is driven by [`bidi`] under ADR 0021.
 
 use base64::prelude::*;
 use serde_json::{Value, json};
 use std::{
+    path::Path,
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 use url::Url;
 
 use crate::{
-    Error, Result,
+    Error, Result, bidi,
+    installed::Engine as Family,
     navigation::{Destination, denied, destination},
     pipe::Pipe,
     profile::Profile,
@@ -28,6 +31,56 @@ pub(super) struct SignInCapture {
     pub(super) user_agent: Option<String>,
 }
 
+const OUTLOOK_HOSTS: [&str; 2] = ["outlook.office.com", "outlook.cloud.microsoft"];
+
+/// Hosts whose session cookies are captured after sign-in.
+pub(super) fn cookie_hosts(authorize: &Url, redirect: &Url, headless: bool) -> Vec<String> {
+    [authorize, redirect]
+        .into_iter()
+        .filter_map(|url| url.host_str().map(String::from))
+        .chain(
+            OUTLOOK_HOSTS
+                .into_iter()
+                .filter(|_| !headless)
+                .map(String::from),
+        )
+        .collect()
+}
+
+/// What to do with a document request in the sign-in browser.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    Continue,
+    Block,
+    Callback,
+}
+
+/// One policy for both browser engines. `headless` is only used by loopback
+/// tests, which may load documents from their own authorize origin.
+pub(super) fn step(
+    url: &str,
+    main: bool,
+    authorize: &Url,
+    redirect: &Url,
+    headless: bool,
+) -> Result<Step> {
+    if denied(url) {
+        return Err(Error::AccessDenied);
+    }
+    if let Ok(parsed) = Url::parse(url) {
+        if main && parsed.origin() == redirect.origin() && parsed.path() == redirect.path() {
+            return Ok(Step::Callback);
+        }
+        if headless && parsed.origin() == authorize.origin() {
+            return Ok(Step::Continue);
+        }
+    }
+    Ok(match destination(url, true, main)? {
+        Destination::Login => Step::Continue,
+        Destination::Outlook | Destination::Block => Step::Block,
+    })
+}
+
 pub(super) struct Browser {
     pipe: Pipe,
     session: String,
@@ -39,6 +92,7 @@ fn field(data: &Value, key: &str) -> Result<String> {
 
 impl Browser {
     pub(super) fn interactive_pkce(
+        (engine, binary): (Family, &Path),
         cancelled: Arc<AtomicBool>,
         authorize_url: &Url,
         redirect_uri: &Url,
@@ -54,7 +108,17 @@ impl Browser {
             let _ = std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700));
         }
         let profile = Profile::at(&temp.path().join("rusty-outlook"))?;
-        let pipe = Pipe::launch(profile, cancelled, headless)?;
+        if engine == Family::Firefox {
+            return bidi::sign_in(
+                binary,
+                profile,
+                cancelled,
+                authorize_url,
+                redirect_uri,
+                headless,
+            );
+        }
+        let pipe = Pipe::launch(binary, profile, cancelled, headless)?;
         let mut browser = Self::attach(pipe)?;
         let user_agent = browser
             .pipe
@@ -79,9 +143,6 @@ impl Browser {
             json!({"url": authorize_url.as_str()}),
         )?;
 
-        let auth_origin = authorize_url.origin();
-        let cb_origin = redirect_uri.origin();
-        let cb_path = redirect_uri.path();
         let deadline = Instant::now() + Duration::from_secs(if headless { 15 } else { 900 });
         let mut fulfilled_callback = false;
 
@@ -107,43 +168,27 @@ impl Browser {
                     }
                     let raw_url = p["request"]["url"].as_str().ok_or(Error::Browser)?;
                     let main = p["frameId"] == main_frame;
-                    if denied(raw_url) {
-                        browser.block(request)?;
-                        return Err(Error::AccessDenied);
-                    }
-                    if let Ok(parsed) = Url::parse(raw_url)
-                        && main
-                        && parsed.origin() == cb_origin
-                        && parsed.path() == cb_path
-                    {
-                        fulfilled_callback = true;
-                        browser.document(
-                            request,
-                            INERT_POLICY,
-                            "<!doctype html><meta charset=utf-8><title>Rusty Outlook</title><p>Sign-in complete.</p>",
-                        )?;
-                        continue;
-                    }
-                    let allowed_loopback =
-                        headless && Url::parse(raw_url).is_ok_and(|u| u.origin() == auth_origin);
-                    if allowed_loopback {
-                        browser.pipe.send(
-                            Some(&browser.session),
-                            "Fetch.continueRequest",
-                            json!({"requestId": request}),
-                        )?;
-                        continue;
-                    }
-                    match destination(raw_url, true, main)? {
-                        Destination::Login => {
+                    let next = step(raw_url, main, authorize_url, redirect_uri, headless);
+                    match next {
+                        Ok(Step::Continue) => {
                             browser.pipe.send(
                                 Some(&browser.session),
                                 "Fetch.continueRequest",
                                 json!({"requestId": request}),
                             )?;
                         }
-                        Destination::Outlook | Destination::Block => {
+                        Ok(Step::Block) => browser.block(request)?,
+                        Ok(Step::Callback) => {
+                            fulfilled_callback = true;
+                            browser.document(
+                                request,
+                                INERT_POLICY,
+                                "<!doctype html><meta charset=utf-8><title>Rusty Outlook</title><p>Sign-in complete.</p>",
+                            )?;
+                        }
+                        Err(error) => {
                             browser.block(request)?;
+                            return Err(error);
                         }
                     }
                 }
@@ -176,13 +221,11 @@ impl Browser {
             .and_then(|s| Url::parse(s).ok())
             .ok_or(Error::Protocol)?;
 
-        let mut cookie_urls = vec![
-            format!("{}/", auth_origin.ascii_serialization()),
-            format!("{}/", cb_origin.ascii_serialization()),
-        ];
+        let mut cookie_urls: Vec<String> = [authorize_url, redirect_uri]
+            .map(|url| format!("{}/", url.origin().ascii_serialization()))
+            .into();
         if !headless {
-            cookie_urls.push("https://outlook.office.com/".into());
-            cookie_urls.push("https://outlook.cloud.microsoft/".into());
+            cookie_urls.extend(OUTLOOK_HOSTS.map(|host| format!("https://{host}/")));
         }
         let cdp_cookies = browser.call("Network.getCookies", json!({"urls": cookie_urls}))?;
         let mut cookies = Vec::new();
@@ -300,7 +343,20 @@ mod tests {
 
     #[test]
     #[ignore = "requires installed Chrome or Chromium and loopback"]
-    fn interactive_pkce_captures_fragment_code_and_cookies_then_closes_browser() {
+    fn chromium_captures_fragment_code_and_cookies_then_closes() {
+        captures_code_and_cookies(Family::Chromium);
+    }
+
+    #[test]
+    #[ignore = "requires an installed Firefox-family browser and loopback"]
+    fn firefox_captures_fragment_code_and_cookies_then_closes() {
+        captures_code_and_cookies(Family::Firefox);
+    }
+
+    /// A sign-in page with a script and a forbidden frame, then a second hop
+    /// that sets a cookie and redirects to the callback.
+    fn captures_code_and_cookies(engine: Family) {
+        let binary = crate::installed::any(engine).expect("no browser of this engine");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let pkce = Pkce::generate().unwrap();
@@ -314,39 +370,106 @@ mod tests {
                 None,
             )
             .unwrap();
-        let expected_state = pkce.state.clone();
-        let base_for_server = base.clone();
-        let server = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let n = conn.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
-            assert!(req.starts_with("GET /common/oauth2/v2.0/authorize?"));
-            write!(
-                conn,
-                "HTTP/1.1 302 Found\r\nSet-Cookie: ESTSAUTHPERSISTENT=synthetic-90d; Path=/; HttpOnly\r\nLocation: {base_for_server}/mail/#code=synthetic-auth-code&state={expected_state}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-            )
-            .unwrap();
+        let location = format!("{base}/mail/#code=synthetic-auth-code&state={}", pkce.state);
+        let (paths, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let mut conn = conn.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let Some(path) = request.split(' ').nth(1) else {
+                    continue;
+                };
+                let path = path.split('?').next().unwrap().to_owned();
+                let (head, body) = match path.as_str() {
+                    "/common/oauth2/v2.0/authorize" => (
+                        "200 OK\r\nContent-Type: text/html".to_owned(),
+                        "<iframe src='http://blocked.invalid/'></iframe><script src='/next.js'></script>",
+                    ),
+                    "/next.js" => (
+                        "200 OK\r\nContent-Type: text/javascript".to_owned(),
+                        "addEventListener('load', () => { location.href = '/done' })",
+                    ),
+                    "/done" => (
+                        format!(
+                            "302 Found\r\nSet-Cookie: ESTSAUTHPERSISTENT=synthetic-90d; Path=/; HttpOnly; Max-Age=7776000\r\nSet-Cookie: scoped=x; Path=/other\r\nLocation: {location}"
+                        ),
+                        "",
+                    ),
+                    _ => ("404 Not Found".to_owned(), ""),
+                };
+                let _ = paths.send(path);
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 {head}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
         });
 
         let capture = Browser::interactive_pkce(
+            (engine, &binary),
             Arc::new(AtomicBool::new(false)),
             &authorize_url,
             &redirect_uri,
             true,
         )
         .unwrap();
-        server.join().unwrap();
 
         assert_eq!(
             parse_callback(&capture.callback_url, &pkce.state).unwrap(),
             "synthetic-auth-code"
         );
-        assert!(
-            capture
-                .cookies
-                .iter()
-                .any(|c| c.name == "ESTSAUTHPERSISTENT" && c.value == "synthetic-90d")
+        let now = crate::auth::now_unix();
+        assert!(capture.cookies.iter().any(|c| {
+            c.name == "ESTSAUTHPERSISTENT"
+                && c.value == "synthetic-90d"
+                && c.http_only
+                && c.host_only
+                && c.expires_at
+                    .is_some_and(|e| (now..now + 7_776_100).contains(&e))
+        }));
+        assert!(capture.cookies.iter().all(|c| c.name != "scoped"));
+        assert_eq!(
+            capture.user_agent.is_some_and(|ua| ua.contains("Firefox/")),
+            engine == Family::Firefox
         );
+        // The code must never be sent to the redirect target.
+        assert!(seen.try_iter().all(|path| path != "/mail/"));
+    }
+
+    #[test]
+    #[ignore = "opens a browser window and contacts Microsoft for 12 seconds"]
+    fn default_browser_stays_on_the_real_sign_in_page_until_cancelled() {
+        let (engine, binary) = crate::installed::find().unwrap();
+        let pkce = Pkce::generate().unwrap();
+        let redirect_uri = Url::parse(crate::auth::REDIRECT_URI).unwrap();
+        let authorize_url = pkce
+            .authorize_url(
+                crate::auth::DEFAULT_LOGIN_ORIGIN,
+                "common",
+                redirect_uri.as_str(),
+                Some("select_account"),
+                None,
+            )
+            .unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let wait = Duration::from_secs(12);
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let result = Browser::interactive_pkce(
+            (engine, &binary),
+            cancelled,
+            &authorize_url,
+            &redirect_uri,
+            false,
+        );
+        assert_eq!(result.err(), Some(Error::Browser));
+        assert!(started.elapsed() >= wait, "{engine:?} stopped early");
     }
 }

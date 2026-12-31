@@ -1,9 +1,10 @@
 //! A local filter over the active folder. No query leaves this process.
+use super::editor::Editor;
+use super::input::Target;
 use super::*;
 
-#[derive(Default)]
 pub(super) struct Search {
-    query: String,
+    pub(super) query: Editor,
     hits: Vec<usize>,
     cursor: usize,
     scroll: UniformListScrollHandle,
@@ -47,12 +48,35 @@ fn matches(mail: &Mailbox, query: &str) -> Vec<usize> {
         .collect()
 }
 
+impl Search {
+    fn new() -> Self {
+        Self {
+            query: Editor::line(String::new(), Some(128)),
+            hits: Vec::new(),
+            cursor: 0,
+            scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.cursor = 0;
+        self.scroll = UniformListScrollHandle::new();
+    }
+}
+
 impl Reader {
+    pub(super) fn search_edited(&mut self) {
+        if let Some(search) = &mut self.search {
+            search.reset();
+        }
+        self.update_search();
+    }
+
     pub(super) fn update_search(&mut self) {
         if let Some(search) = &mut self.search
             && let Some(mail) = &self.model.mail
         {
-            search.hits = matches(mail, &search.query);
+            search.hits = matches(mail, &search.query.text);
             search.cursor = search.cursor.min(search.hits.len().saturating_sub(1));
         }
     }
@@ -65,7 +89,7 @@ impl Reader {
         self.review_link = None;
         self.move_menu = None;
         self.batch.clear();
-        self.search = self.search.is_none().then(Search::default);
+        self.search = self.search.is_none().then(Search::new);
         self.update_search();
         cx.notify();
     }
@@ -74,7 +98,6 @@ impl Reader {
         let Some(search) = &mut self.search else {
             return;
         };
-        let mut input = None;
         match key.key.as_str() {
             "escape" => return self.toggle_search(cx),
             "enter" => {
@@ -96,38 +119,26 @@ impl Reader {
                 cx.notify();
                 return;
             }
-            "backspace" => {
-                search.query.pop();
+            "u" if super::command(&key.modifiers) => {
+                search.query.select_all();
+                search.query.insert("", false);
             }
-            "u" if key.modifiers.control => search.query.clear(),
-            "v" if key.modifiers.control => input = cx.read_from_clipboard().and_then(|i| i.text()),
-            _ if key.modifiers.control || key.modifiers.platform => return,
-            "space" => input = Some(" ".into()),
-            _ => input = key.key_char.clone(),
+            _ => {
+                let before = search.query.text.clone();
+                search.query.edit(key, false, cx);
+                if before == search.query.text {
+                    cx.notify();
+                    return;
+                }
+            }
         }
-        if let Some(text) = input {
-            search.query.extend(
-                text.chars()
-                    .filter(|c| !c.is_control())
-                    .take(128usize.saturating_sub(search.query.chars().count())),
-            );
-        }
-        search.cursor = 0;
-        search.scroll = UniformListScrollHandle::new();
-        self.update_search();
+        self.search_edited();
         cx.notify();
     }
 
     pub(super) fn search_field(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let active = self.search.is_some();
-        let value = self
-            .search
-            .as_ref()
-            .map(|s| s.query.clone())
-            .unwrap_or_default();
-        line()
+        let field = line()
             .id("search")
-            .cursor_pointer()
             .gap_2()
             .px_3()
             .h_8()
@@ -135,32 +146,51 @@ impl Reader {
             .rounded_md()
             .bg(rgb(self.colors.sidebar))
             .border_1()
-            .border_color(rgb(if active {
+            .border_color(rgb(if self.search.is_some() {
                 self.colors.blue
             } else {
                 self.colors.border
             }))
             .text_sm()
-            .child(Icon::Search.draw(self.colors.muted))
+            .child(Icon::Search.draw(self.colors.muted));
+        let hint = |text: &'static str| {
+            div()
+                .truncate()
+                .text_color(rgb(self.colors.muted))
+                .child(text)
+        };
+        let Some(search) = &self.search else {
+            return field
+                .cursor_pointer()
+                .child(hint(if self.compact {
+                    "Search"
+                } else if cfg!(target_os = "macos") {
+                    "Search loaded mail · ⌘F"
+                } else {
+                    "Search loaded mail · Ctrl+F"
+                }))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_search(cx)));
+        };
+        field
             .child(
                 div()
+                    .relative()
+                    .flex()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .when(rtl(&value), |d| d.text_right())
-                    .when(value.is_empty(), |d| d.text_color(rgb(self.colors.muted)))
-                    .child(if !value.is_empty() {
-                        value
-                    } else if active {
-                        "Type to filter…".into()
-                    } else if self.compact {
-                        "Search".into()
-                    } else {
-                        "Search loaded mail · Ctrl+F".into()
-                    }),
+                    .h(px(22.))
+                    .when(search.query.text.is_empty(), |d| {
+                        d.child(hint("Type to filter…").absolute().inset_0())
+                    })
+                    .child(self.field(Target::Search, &search.query, cx)),
             )
-            .when(active, |d| d.child("×"))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_search(cx)))
+            .child(
+                div()
+                    .id("search-close")
+                    .cursor_pointer()
+                    .child("×")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_search(cx))),
+            )
     }
 
     pub(super) fn search_results(&self, search: &Search, cx: &mut Context<Self>) -> Div {

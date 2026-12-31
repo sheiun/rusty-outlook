@@ -7,10 +7,12 @@ publish.workspace = true
 
 [features]
 default = ["desktop"]
-desktop = ["dep:url", "dep:signal-hook", "dep:unicode-bidi", "dep:unicode-segmentation", "dep:jiff", "dep:outlook-web", "dep:async-channel", "dep:gpui", "dep:gpui_platform"]
+desktop = ["dep:url", "dep:signal-hook", "dep:unicode-bidi", "dep:unicode-segmentation", "dep:jiff", "dep:outlook-web", "dep:async-channel", "dep:gpui", "dep:gpui_platform", "dep:raw-window-handle", "dep:rustix", "dep:serde_json", "dep:block2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:objc2-web-kit"]
 
 [dependencies]
 url = { version = "2", optional = true }
+rustix = { version = "1", features = ["process"], optional = true }
+serde_json = { version = "1", optional = true }
 signal-hook = { version = "0.3", optional = true }
 unicode-segmentation = { version = "1", optional = true }
 unicode-bidi = {version = "0.3",optional = true}
@@ -22,5 +24,28 @@ outlook-core.workspace = true
 gpui = { version = "0.3", optional = true, default-features = false }
 gpui_platform = { version = "0.3", optional = true, default-features = false, features = ["wayland", "x11"] }
 
+# Compile shaders at launch so a build does not need Xcode's Metal toolchain.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { version = "0.3", optional = true, default-features = false, features = ["font-kit", "runtime_shaders"] }
+
+raw-window-handle = { version = "0.6", optional = true }
+block2 = { version = "0.6", optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3", optional = true }
+objc2-foundation = { version = "0.3", optional = true }
+objc2-user-notifications = { version = "0.3", optional = true, default-features = false, features = [
+    "std", "bitflags", "block2", "UNUserNotificationCenter",
+] }
+objc2-web-kit = { version = "0.3", optional = true }
+
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-core-graphics = "0.3"
+
+# System web views need the main thread, which the test harness keeps.
+[[test]]
+name = "webmail"
+harness = false
+required-features = ["desktop"]

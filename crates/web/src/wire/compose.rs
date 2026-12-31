@@ -5,8 +5,11 @@ use outlook_core::compose::{Draft, Response};
 
 pub(crate) enum Operation<'a> {
     Inspect(&'a ItemId),
+    /// The complete, unfiltered body, so that it can be written back.
+    InspectFormatted(&'a ItemId),
     Create(&'a Draft, &'a FolderId, Option<&'a str>),
-    Update(&'a Draft, &'a Version),
+    /// Formatted drafts supply the complete body to store.
+    Update(&'a Draft, &'a Version, Option<&'a str>),
     Send(
         &'a Draft,
         &'a Version,
@@ -14,7 +17,8 @@ pub(crate) enum Operation<'a> {
         Option<(&'a SensitivityLabel, &'a str, &'a str)>,
     ),
     Discard(&'a Version),
-    Upload(&'a Version, &'a str, &'a [u8]),
+    /// With `true`, the file is a picture placed in the text.
+    Upload(&'a Version, &'a str, &'a [u8], bool),
     Remove(&'a outlook_core::AttachmentId),
     Download(&'a outlook_core::AttachmentId),
 }
@@ -28,25 +32,56 @@ fn item_id(id: &ItemId, key: &str) -> Value {
     json!({"__type":"ItemId:#Exchange","Id":id.as_str(),"ChangeKey":key})
 }
 
-fn fields(draft: &Draft, sending: bool) -> Result<Value> {
+/// PidLidVerbResponse. Exchange counts a vote by this property.
+fn vote_property() -> Value {
+    json!({"__type":"ExtendedPropertyUri:#Exchange","DistinguishedPropertySetId":"Common",
+        "PropertyId":0x8524,"PropertyType":"String"})
+}
+
+fn vote(item: &Value) -> Option<String> {
+    item["ExtendedProperty"].as_array()?.iter().find(|p| {
+        p["ExtendedFieldURI"]["PropertyId"] == 0x8524
+            && p["ExtendedFieldURI"]["DistinguishedPropertySetId"] == "Common"
+    })?["Value"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(String::from)
+}
+
+fn fields(draft: &Draft, sending: bool, body: Option<Value>) -> Result<Value> {
     let addresses = draft.validate(sending).map_err(|_| Error::Checkpoint)?;
     let recipients = addresses.map(|group| {
         group.into_iter().map(|address|
         json!({"Name":address,"EmailAddress":address,"RoutingType":"SMTP","MailboxType":"OneOff"})
     ).collect::<Vec<_>>()
     });
-    Ok(json!({
+    let mut fields = json!({
         "ToRecipients":recipients[0],"CcRecipients":recipients[1],"BccRecipients":recipients[2],
-        "Subject":draft.subject,"Body":{"BodyType":"Text","Value":draft.body},
+        "Subject":draft.subject,
         "IsDeliveryReceiptRequested":false,"IsReadReceiptRequested":false
-    }))
+    });
+    if let Some(body) = body {
+        fields["Body"] = body;
+    }
+    Ok(fields)
 }
 
 impl Operation<'_> {
     pub(crate) fn request(&self) -> Result<Value> {
         let (action, body) = match *self {
-            Self::Inspect(item) => {
+            Self::Inspect(item) | Self::InspectFormatted(item) => {
                 let mut shape = item_shape();
+                if matches!(self, Self::InspectFormatted(_)) {
+                    shape["BodyType"] = json!("HTML");
+                    shape["MaximumBodySize"] = json!(crate::html::MAX_FORMATTED);
+                    for key in [
+                        "FilterHtmlContent",
+                        "BlockContentFromUnknownSenders",
+                        "BlockExternalImagesIfSenderUntrusted",
+                    ] {
+                        shape[key] = json!(false);
+                    }
+                }
                 shape["AdditionalProperties"] = json!(
                     [
                         "Body",
@@ -67,6 +102,10 @@ impl Operation<'_> {
                     ]
                     .map(|key| json!({"__type":"PropertyUri:#Exchange","FieldURI":key}))
                 );
+                shape["AdditionalProperties"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(vote_property());
                 (
                     "GetItem",
                     json!({"__type":"GetItemRequest:#Exchange","ItemShape":shape,
@@ -74,7 +113,13 @@ impl Operation<'_> {
                 )
             }
             Self::Create(draft, drafts, source_key) => {
-                let mut message = fields(draft, false)?;
+                let body = if draft.formatted {
+                    json!({"BodyType":"HTML","Value":crate::reply::opening(
+                        &draft.body, &draft.looks, draft.signature.as_deref())})
+                } else {
+                    json!({"BodyType":"Text","Value":draft.body})
+                };
+                let mut message = fields(draft, false, Some(body))?;
                 message["__type"] = json!("Message:#Exchange");
                 if let Some((kind, id)) = &draft.reference {
                     message["ReferenceItemId"] = item_id(id, source_key.ok_or(Error::Checkpoint)?);
@@ -83,8 +128,9 @@ impl Operation<'_> {
                         Response::ReplyAll => "ReplyAllToItem:#Exchange",
                         Response::Forward => "ForwardItem:#Exchange",
                     });
-                    // The editor supplies the full plain-text quote. Never request
-                    // server-generated recipients or copy an attachment list.
+                    // A plain-text body already contains the quote. Above a formatted
+                    // one the server adds it. Never request server-generated
+                    // recipients or copy an attachment list.
                     message["NewBodyContent"] = message["Body"].take();
                     message.as_object_mut().unwrap().remove("Body");
                 }
@@ -97,9 +143,16 @@ impl Operation<'_> {
                     "ItemShape":{"__type":"ItemResponseShape:#Exchange","BaseShape":"IdOnly"}}),
                 )
             }
-            Self::Update(draft, version) | Self::Send(draft, version, _, _) => {
+            Self::Update(draft, version, _) | Self::Send(draft, version, _, _) => {
                 let sending = matches!(self, Self::Send(..));
-                let values = fields(draft, sending)?;
+                let body = match self {
+                    Self::Update(_, _, Some(html)) => Some(json!({"BodyType":"HTML","Value":html})),
+                    // The verified body is already stored. Sending leaves it alone.
+                    _ if draft.formatted && sending => None,
+                    _ if draft.formatted => return Err(Error::Checkpoint),
+                    _ => Some(json!({"BodyType":"Text","Value":draft.body})),
+                };
+                let values = fields(draft, sending, body)?;
                 let mut updates = values
                     .as_object()
                     .unwrap()
@@ -110,6 +163,12 @@ impl Operation<'_> {
                         "Item":{"__type":"Message:#Exchange",(field):value}})
                     })
                     .collect::<Vec<_>>();
+                if let Some(option) = &draft.vote {
+                    updates.push(crate::labels::extended_update(
+                        vote_property(),
+                        option.clone(),
+                    ));
+                }
                 if let Self::Send(_, _, _, Some((label, tenant_id, set_date))) = self {
                     updates.extend(label.update_fields(tenant_id, set_date));
                 }
@@ -126,14 +185,18 @@ impl Operation<'_> {
                 }
                 ("UpdateItem", body)
             }
-            Self::Upload(v, name, bytes) => {
+            Self::Upload(v, name, bytes, placed) => {
                 use base64::prelude::*;
+                let mut file = json!({"__type":"FileAttachment:#Exchange","Name":name,
+                    "IsInline":placed,"Content":BASE64_STANDARD.encode(bytes)});
+                if placed {
+                    file["ContentId"] = json!(crate::reply::picture_id(name));
+                }
                 (
                     "CreateAttachment",
                     json!({"__type":"CreateAttachmentRequest:#Exchange",
                     "ParentItemId":item_id(&v.item,&v.change_key),
-                    "Attachments":[{"__type":"FileAttachment:#Exchange","Name":name,
-                        "IsInline":false,"Content":BASE64_STANDARD.encode(bytes)}]}),
+                    "Attachments":[file]}),
                 )
             }
             Self::Remove(id) => (
@@ -214,7 +277,13 @@ pub(crate) fn located(item: &Value, folder: &FolderId, draft: bool) -> bool {
     item["ParentFolderId"]["Id"] == folder.as_str() && item["IsDraft"] == draft
 }
 
-pub(crate) fn draft(item: &Value, folder: &FolderId, own: &str) -> Result<SavedDraft> {
+/// `formatted` drafts must contain the editor's block above the original.
+pub(crate) fn draft(
+    item: &Value,
+    folder: &FolderId,
+    own: &str,
+    formatted: bool,
+) -> Result<SavedDraft> {
     if !located(item, folder, true)
         || item["IsSubmitted"] == true
         || item["IsSendIndividually"] == true
@@ -244,19 +313,34 @@ pub(crate) fn draft(item: &Value, folder: &FolderId, own: &str) -> Result<SavedD
             .map(|a| a.join("; "))
     };
     let body = &item["Body"];
-    if body["IsTruncated"] == true || body["BodyType"] != "Text" {
+    if body["IsTruncated"] == true || body["BodyType"] != if formatted { "HTML" } else { "Text" } {
         return Err(Error::Checkpoint);
     }
+    let value = body["Value"].as_str();
+    let ((text, looks), source) = if formatted {
+        let source = value.ok_or(Error::Checkpoint)?;
+        (
+            crate::reply::typed(source).ok_or(Error::Checkpoint)?,
+            Some(source.to_owned()),
+        )
+    } else {
+        let text = value.ok_or(Error::Protocol)?.replace("\r\n", "\n");
+        ((text, Default::default()), None)
+    };
     let draft = Draft {
         reference: None,
         to: addresses("ToRecipients")?,
         cc: addresses("CcRecipients")?,
         bcc: addresses("BccRecipients")?,
         subject: item["Subject"].as_str().unwrap_or_default().into(),
-        body: body["Value"]
-            .as_str()
-            .ok_or(Error::Protocol)?
-            .replace("\r\n", "\n"),
+        body: text,
+        looks,
+        vote: vote(item),
+        signature: source
+            .as_deref()
+            .and_then(crate::reply::signature)
+            .map(Into::into),
+        formatted,
     };
     draft.validate(false).map_err(|_| Error::Checkpoint)?;
     let attachments = super::details(item).attachments.unwrap_or_default();
@@ -275,5 +359,6 @@ pub(crate) fn draft(item: &Value, folder: &FolderId, own: &str) -> Result<SavedD
         version: version(item)?,
         draft,
         attachments,
+        source,
     })
 }

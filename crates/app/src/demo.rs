@@ -34,7 +34,7 @@ fn row(
     }
 }
 
-fn message(id: &str, folder: &str, sender: &str, text: &str) -> ItemUpdate {
+pub(crate) fn message(id: &str, folder: &str, sender: &str, text: &str) -> ItemUpdate {
     ItemUpdate {
         details: Default::default(),
         received_at: None,
@@ -257,6 +257,32 @@ pub fn populate_showcase(mail: &mut Mailbox) {
         ))]);
 }
 
+/// The invitation refers to the same event as the demo calendar.
+#[cfg(feature = "desktop")]
+pub fn invite(mail: &mut Mailbox, event: &outlook_core::calendar::CalendarEvent) {
+    use outlook_core::calendar::{EventResponse, Meeting, MeetingKind};
+    let mut update = message(
+        "facilities-invitation",
+        "inbox",
+        "Noor Hamad",
+        "Please join the Facilities review in Atlas to go over the room allocations.",
+    );
+    update.details.meeting = Some(Meeting {
+        kind: MeetingKind::Request,
+        start: event.start.clone(),
+        end: event.end.clone(),
+        all_day: false,
+        recurring: false,
+        location: event.location.clone(),
+        organizer: event.organizer.clone(),
+        is_organizer: false,
+        response: EventResponse::NoResponseReceived,
+        event: Some(event.id.clone()),
+    });
+    mail.thread_mut("showcase-invite".parse().unwrap())
+        .merge([Ok(update)]);
+}
+
 #[cfg(test)]
 #[test]
 fn showcase_has_a_multifolder_rich_thread_without_changing_the_base_demo() {
@@ -318,6 +344,7 @@ impl ShowcaseCalendar {
             location: Some("Atlas".into()),
             organizer: Some("Noor Hamad".into()),
             preview: "Review the room allocations.".into(),
+            reminder: Some(15),
         };
         let all_day = CalendarEvent {
             id: "office-move".parse().unwrap(),
@@ -333,12 +360,17 @@ impl ShowcaseCalendar {
             location: None,
             organizer: None,
             preview: String::new(),
+            reminder: None,
         };
         Self {
             folder,
             events: vec![meeting, all_day],
             next_id: 0,
         }
+    }
+
+    pub fn invitation(&self) -> &outlook_core::calendar::CalendarEvent {
+        &self.events[0]
     }
 
     pub fn apply(
@@ -390,8 +422,17 @@ impl ShowcaseCalendar {
             CalendarCommand::Create(event)
                 if event.folder_id == self.folder.id && event.valid() =>
             {
-                let start: jiff::civil::DateTime = event.start.parse().ok()?;
-                let end: jiff::civil::DateTime = event.end.parse().ok()?;
+                // The event names a wall clock. The list holds instants.
+                let zone = if event.zone == "UTC" {
+                    jiff::tz::TimeZone::UTC
+                } else {
+                    jiff::tz::TimeZone::system()
+                };
+                let instant = |text: &str| {
+                    let time: jiff::civil::DateTime = text.parse().ok()?;
+                    Some(time.to_zoned(zone.clone()).ok()?.timestamp())
+                };
+                let (start, end) = (instant(&event.start)?, instant(&event.end)?);
                 if start >= end {
                     return None;
                 }
@@ -402,22 +443,102 @@ impl ShowcaseCalendar {
                     id: id.clone(),
                     folder_id: event.folder_id.clone(),
                     subject: event.subject.clone(),
-                    start: event.start.clone(),
-                    end: event.end.clone(),
+                    start: start.to_string(),
+                    end: end.to_string(),
                     all_day: false,
                     cancelled: false,
-                    is_meeting: false,
+                    is_meeting: event.invites(),
                     is_organizer: true,
                     response: EventResponse::Organizer,
-                    location: Some(event.location.clone()),
+                    location: Some(
+                        event
+                            .rooms
+                            .iter()
+                            .map(|room| room.name.as_str())
+                            .chain([event.location.as_str()])
+                            .filter(|name| !name.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    )
+                    .filter(|place| !place.is_empty()),
                     organizer: None,
                     preview: event.body.clone(),
+                    reminder: Some(15),
                 });
                 Some(CalendarResult::Created(id))
             }
             CalendarCommand::Create(_) => None,
         }
     }
+}
+
+/// Directory answers for the demo. Names, rooms and times are invented.
+#[cfg(feature = "desktop")]
+pub fn look_up(lookup: &outlook_web::Lookup) -> Option<outlook_web::Found> {
+    use outlook_core::{
+        calendar::{Attendee, EventDetails, EventResponse},
+        directory::{Person, Schedule, Slot},
+    };
+    use outlook_web::{Found, Lookup};
+    let person = |name: &str, address: &str, detail: &str| Person {
+        name: name.into(),
+        address: format!("{address}@example.invalid"),
+        detail: detail.into(),
+    };
+    Some(match lookup {
+        Lookup::People(query) => {
+            let query = query.to_lowercase();
+            Found::People(
+                [
+                    person("Maya Chen", "maya", "Designer"),
+                    person("Sam Rivera", "sam", "Operations"),
+                    person("Noor Hamad", "noor", "Facilities"),
+                    person("陳怡君", "yichun", "Research"),
+                ]
+                .into_iter()
+                .filter(|p| p.name.to_lowercase().contains(&query) || p.address.contains(&query))
+                .collect(),
+            )
+        }
+        Lookup::Rooms => Found::Rooms(vec![
+            person("Atlas", "atlas", "North wing"),
+            person("Studio B", "studio-b", "Second floor"),
+            person("Willow", "willow", ""),
+        ]),
+        Lookup::Busy { addresses, .. } => Found::Busy(
+            addresses
+                .iter()
+                .map(|address| {
+                    let mut slots = vec![Slot::Free; 96];
+                    // Two invented blocks that differ for each address.
+                    let shift = address.len() % 4 * 4;
+                    slots[36 + shift..42 + shift].fill(Slot::Busy);
+                    slots[56 + shift..60 + shift].fill(Slot::Tentative);
+                    Schedule {
+                        address: address.clone(),
+                        slots,
+                    }
+                })
+                .collect(),
+        ),
+        Lookup::Event(_) => {
+            let guest = |name: &str, response, optional| Attendee {
+                name: name.into(),
+                response,
+                optional,
+            };
+            Found::Event(EventDetails {
+                attendees: vec![
+                    guest("Alex Rivera", EventResponse::NoResponseReceived, false),
+                    guest("Sam Rivera", EventResponse::Accept, false),
+                    guest("Maya Chen", EventResponse::Tentative, true),
+                ],
+                join: Some("https://teams.example.invalid/l/meetup-join/demo".into()),
+                body: "Review the room allocations.\n\nBring the floor plan.".into(),
+            })
+        }
+        _ => return None,
+    })
 }
 
 #[cfg(all(test, feature = "desktop"))]
@@ -475,6 +596,19 @@ pub fn startup(full: &Mailbox, limit: usize) -> Mailbox {
     );
     mail.synced_at = full.synced_at;
     mail
+}
+
+#[cfg(feature = "desktop")]
+pub fn signatures() -> outlook_web::Signatures {
+    let signature = std::sync::Arc::new(outlook_web::Signature {
+        name: "Demo".into(),
+        html: Some("<div style=\"color:#174e86\">Alex Rivera<br>Field Studio</div>".into()),
+        text: "Alex Rivera\nField Studio".into(),
+    });
+    outlook_web::Signatures {
+        new: Some(signature.clone()),
+        reply: Some(signature),
+    }
 }
 
 #[cfg(feature = "desktop")]

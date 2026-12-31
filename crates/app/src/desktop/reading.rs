@@ -1,20 +1,97 @@
 //! Render only inert text. Expanding an item switches between local bodies.
 use super::*;
 use outlook_core::{Body, Thread};
-use outlook_web::{RichBlock, RichDocument, rich_document};
+use outlook_web::{FolderRole, RichBlock, RichDocument, rich_document};
+
+/// A conversation covers every folder. Deleted messages are left out, unless
+/// nothing else remains.
+pub(super) fn without_deleted<'a>(
+    thread: &'a Thread,
+    roles: &HashMap<FolderId, FolderRole>,
+) -> Vec<&'a Item> {
+    let kept: Vec<_> = thread
+        .items()
+        .iter()
+        .filter(|item| {
+            item.folder.as_ref().and_then(|id| roles.get(id)) != Some(&FolderRole::Deleted)
+        })
+        .collect();
+    if kept.is_empty() {
+        thread.items().iter().collect()
+    } else {
+        kept
+    }
+}
 
 impl Reader {
+    /// The messages on screen, which are also the ones replies and AI help use.
+    pub(super) fn shown_items<'a>(&self, thread: &'a Thread) -> Vec<&'a Item> {
+        let roles = &self.model.mode.roles;
+        if roles.get(&self.folder().id) == Some(&FolderRole::Deleted)
+            || (self.show_deleted.is_some() && self.show_deleted == self.selected_id())
+        {
+            return thread.items().iter().collect();
+        }
+        without_deleted(thread, roles)
+    }
+
+    fn toggle_deleted(&mut self, cx: &mut Context<Self>) {
+        let id = self.selected_id();
+        self.show_deleted = if self.show_deleted == id { None } else { id };
+        cx.notify();
+    }
+
+    /// Says that messages are hidden, or how to hide them again.
+    fn deleted_line(&self, thread: &Thread, cx: &mut Context<Self>) -> Option<Div> {
+        let hidden = thread.items().len() - self.shown_items(thread).len();
+        let (note, label) = if hidden > 0 {
+            let note = match hidden {
+                1 => "1 deleted message hidden".into(),
+                n => format!("{n} deleted messages hidden"),
+            };
+            (note, "Show")
+        } else if self.show_deleted.is_some()
+            && self.show_deleted == self.selected_id()
+            && without_deleted(thread, &self.model.mode.roles).len() < thread.items().len()
+        {
+            ("Deleted messages shown".into(), "Hide")
+        } else {
+            return None;
+        };
+        Some(
+            line()
+                .px_6()
+                .h_9()
+                .gap_2()
+                .flex_shrink_0()
+                .bg(rgb(self.colors.sidebar))
+                .child(self.detail(note))
+                .child(
+                    div()
+                        .id("deleted-messages")
+                        .cursor_pointer()
+                        .text_sm()
+                        .text_color(rgb(self.colors.blue))
+                        .child(label)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_deleted(cx))),
+                ),
+        )
+    }
+
     pub(super) fn toggle_text(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.selected_id()
             && let Some(thread) = self.mail().thread(&id)
-            && thread
-                .items()
-                .iter()
-                .any(|item| item.alternate_text().is_some())
+            && self.has_history(thread)
         {
             self.expanded = !self.expanded;
             cx.notify();
         }
+    }
+
+    fn has_history(&self, thread: &Thread) -> bool {
+        self.shown_items(thread)
+            .iter()
+            .any(|item| item.alternate_text().is_some() || self.formatted_history(item))
     }
 
     fn received(&self, time: SystemTime) -> String {
@@ -74,6 +151,10 @@ impl Reader {
                     .bg(rgb(self.colors.surface))
             })
             .border_color(rgb(self.colors.border))
+            .on_mouse_down(MouseButton::Right, {
+                let key = item.id.clone();
+                cx.listener(move |this, _, _, cx| this.message_menu(&key, cx))
+            })
             .child(
                 line()
                     .gap_3()
@@ -141,62 +222,38 @@ impl Reader {
             })
             .when(
                 thread.is_some()
-                    && item.details.is_draft != Some(true)
                     && self.composer.is_none()
                     && !self.writing()
-                    && matches!(
-                        item.reading_text(),
-                        ReadingText::Unique(_) | ReadingText::Normalized(_)
-                    ),
+                    && compose::can_respond(item),
                 |d| d.child(self.responses(item, index, cx)),
             )
+            .children(self.voting(thread, item, index, cx))
             .when_some(note.filter(|_| document.is_none()), |d, label| {
                 d.child(self.detail(label.into()))
             })
-            .when(
-                self.config
-                    .is_some_and(|c| c.scenario == Scenario::Showcase)
-                    && item.id.as_str() == "facilities-invitation",
-                |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .p_3()
-                            .rounded_md()
-                            .bg(rgb(self.colors.sidebar))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Facilities review · Atlas"),
-                            )
-                            .child(self.detail("Meeting invitation from Noor Hamad".into()))
-                            .child(self.read_button(
-                                "showcase-open-event",
-                                "View in Calendar",
-                                Self::toggle_calendar,
-                                cx,
-                            )),
+            .children(self.meeting_card(thread, item, index, cx))
+            .child(self.formatted_message(
+                item,
+                index,
+                |cx| {
+                    if let Some(document) = document {
+                        return self.rich_message(item, index, document, cx);
+                    }
+                    div().line_height(px(23.)).max_w(px(760.)).children(
+                        text.splitn(256, "\n\n")
+                            .enumerate()
+                            .map(|(i, paragraph)| self.paragraph(paragraph, index * 256 + i, cx)),
                     )
                 },
-            )
-            .child(if let Some(document) = document {
-                self.rich_message(item, index, document, cx)
-            } else {
-                div().line_height(px(23.)).max_w(px(760.)).children(
-                    text.splitn(256, "\n\n")
-                        .enumerate()
-                        .map(|(i, paragraph)| self.paragraph(paragraph, index * 256 + i, cx)),
-                )
-            })
+                cx,
+            ))
             .when(inline > 0, |d| {
                 let key = (item.id.clone(), "Inline attachments");
                 let open = self.expanded_sections.contains(&key);
                 let status = if open {
-                    "Hide inline images"
+                    "Hide files of pictures in this message"
                 } else {
-                    "Show inline attachments"
+                    "List files of pictures in this message"
                 };
                 if self.config.is_some() {
                     return d
@@ -450,10 +507,21 @@ impl Reader {
         let Some(row) = self.selected.and_then(|i| self.folder().rows().get(i)) else {
             return self.empty("Select a conversation");
         };
+        if let Some(preview) = self.visible_preview() {
+            return self.preview_pane(preview, 0., cx);
+        }
         let Some(thread) = self.mail().thread(&row.id) else {
-            return self.preview(row, cx);
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(self.response_bar(cx))
+                .children(self.assist_panel(cx))
+                .child(self.preview(row, cx).min_h_0());
         };
-        let n = thread.items().len();
+        let items = self.shown_items(thread);
+        let n = items.len();
         let label = if n == 1 {
             "1 message".into()
         } else {
@@ -465,35 +533,35 @@ impl Reader {
             .flex_1()
             .min_w_0()
             .child(self.reading_header(row, label))
+            .child(self.response_bar(cx))
+            .children(self.assist_panel(cx))
             .when(self.show_toolbar(), |d| d.child(self.toolbar(cx)))
             .when_some(self.move_menu.as_ref(), |d, menu| {
                 d.child(self.move_picker(menu, cx))
             })
-            .when(
-                thread.items().iter().any(|i| i.alternate_text().is_some()),
-                |d| {
-                    d.child(
-                        line()
-                            .px_6()
-                            .h_9()
-                            .flex_shrink_0()
-                            .bg(rgb(self.colors.sidebar))
-                            .child(
-                                div()
-                                    .id("body-format")
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .text_color(rgb(self.colors.blue))
-                                    .child(if self.expanded {
-                                        "Hide quoted history · H"
-                                    } else {
-                                        "Show quoted history · H"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_text(cx))),
-                            ),
-                    )
-                },
-            )
+            .when(self.has_history(thread), |d| {
+                d.child(
+                    line()
+                        .px_6()
+                        .h_9()
+                        .flex_shrink_0()
+                        .bg(rgb(self.colors.sidebar))
+                        .child(
+                            div()
+                                .id("body-format")
+                                .cursor_pointer()
+                                .text_sm()
+                                .text_color(rgb(self.colors.blue))
+                                .child(if self.expanded {
+                                    "Hide quoted history · H"
+                                } else {
+                                    "Show quoted history · H"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_text(cx))),
+                        ),
+                )
+            })
+            .children(self.deleted_line(thread, cx))
             .when(thread.truncated || thread.unsupported > 0, |d| {
                 let note = match (thread.truncated, thread.unsupported) {
                     (true, 0) => "Some messages or text were truncated.".into(),
@@ -517,8 +585,7 @@ impl Reader {
                         )
                     })
                     .children(
-                        thread
-                            .items()
+                        items
                             .iter()
                             .enumerate()
                             .map(|(index, item)| self.message(Some(thread), item, index, cx)),
@@ -529,10 +596,14 @@ impl Reader {
                                 self.detail("Additional message bodies are unavailable.".into()),
                             ));
                         }
-                        d.children(thread.failed().iter().enumerate().map(|(index, id)| {
+                        let hidden = |id: &outlook_core::ItemId| {
+                            thread.items().iter().any(|item| &item.id == id)
+                                && items.iter().all(|item| &item.id != id)
+                        };
+                        let failed = thread.failed().iter().filter(|id| !hidden(id));
+                        d.children(failed.enumerate().map(|(index, id)| {
                             let action = Action::Retry(row.id.clone(), id.clone());
-                            let label = thread
-                                .items()
+                            let label = items
                                 .iter()
                                 .position(|i| &i.id == id)
                                 .map(|i| format!("Message {} needs text.", i + 1))
@@ -559,5 +630,42 @@ impl Reader {
                         }))
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleted_messages_stay_out_of_a_conversation_unless_nothing_else_is_left() {
+        let roles = HashMap::from([
+            ("trash".parse().unwrap(), FolderRole::Deleted),
+            ("inbox".parse().unwrap(), FolderRole::Inbox),
+        ]);
+        let shown = |messages: &[(&str, Option<&str>)]| {
+            let mut thread = Thread::default();
+            thread.merge(messages.iter().map(|(id, folder)| {
+                Ok(outlook_core::ItemUpdate {
+                    id: id.parse().unwrap(),
+                    folder: folder.map(|folder| folder.parse().unwrap()),
+                    ..crate::demo::message("any", "inbox", "Ari Patel", "Hello")
+                })
+            }));
+            without_deleted(&thread, &roles)
+                .iter()
+                .map(|item| item.id.as_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shown(&[
+                ("draft", Some("trash")),
+                ("received", Some("inbox")),
+                ("filed", Some("custom")),
+                ("unknown", None),
+            ]),
+            ["received", "filed", "unknown"]
+        );
+        assert_eq!(shown(&[("only", Some("trash"))]), ["only"]);
     }
 }

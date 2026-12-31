@@ -25,7 +25,11 @@ const HEADER: &[u8; 5] = b"ROVT\x01";
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 const MAX_VAULT_BYTES: u64 = 1024 * 1024;
+#[cfg(target_os = "macos")]
+const KEYCHAIN_ACCOUNT: &str = "vault-v1";
+#[cfg(not(target_os = "macos"))]
 const KEYRING_LABEL: &str = "Rusty Outlook session vault key";
+#[cfg(not(target_os = "macos"))]
 const KEYRING_ATTRS: [(&str, &str); 2] = [("application", "rusty-outlook"), ("vault", "v1")];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -298,6 +302,65 @@ pub(crate) trait KeyStore {
 
 pub(crate) struct SystemKeyring;
 
+/// macOS login Keychain backend. One generic password per attribute set.
+#[cfg(target_os = "macos")]
+mod keychain {
+    use super::*;
+    use security_framework::passwords::{
+        delete_generic_password, get_generic_password, set_generic_password,
+    };
+
+    const SERVICE: &str = "rusty-outlook";
+    const NOT_FOUND: i32 = -25300; // errSecItemNotFound
+
+    pub(super) fn get(account: &str) -> Result<Option<[u8; KEY_LEN]>> {
+        let raw = match get_generic_password(SERVICE, account) {
+            Ok(raw) => Zeroizing::new(raw),
+            Err(e) if e.code() == NOT_FOUND => return Ok(None),
+            Err(_) => return Err(Error::Profile),
+        };
+        let decoded = Zeroizing::new(
+            BASE64_STANDARD
+                .decode(raw.as_slice())
+                .map_err(|_| Error::Profile)?,
+        );
+        decoded
+            .as_slice()
+            .try_into()
+            .map(Some)
+            .map_err(|_| Error::Profile)
+    }
+
+    pub(super) fn set(account: &str, key: &[u8; KEY_LEN]) -> Result<()> {
+        let encoded = Zeroizing::new(BASE64_STANDARD.encode(key));
+        set_generic_password(SERVICE, account, encoded.as_bytes()).map_err(|_| Error::Profile)
+    }
+
+    pub(super) fn delete(account: &str) -> Result<()> {
+        match delete_generic_password(SERVICE, account) {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == NOT_FOUND => Ok(()),
+            Err(_) => Err(Error::Profile),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl KeyStore for SystemKeyring {
+    fn get(&self) -> Result<Option<[u8; KEY_LEN]>> {
+        keychain::get(KEYCHAIN_ACCOUNT)
+    }
+
+    fn set(&self, key: &[u8; KEY_LEN]) -> Result<()> {
+        keychain::set(KEYCHAIN_ACCOUNT, key)
+    }
+
+    fn delete(&self) -> Result<()> {
+        keychain::delete(KEYCHAIN_ACCOUNT)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn run_async<F: std::future::Future>(future: F) -> Result<F::Output> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -306,6 +369,7 @@ fn run_async<F: std::future::Future>(future: F) -> Result<F::Output> {
     Ok(rt.block_on(future))
 }
 
+#[cfg(not(target_os = "macos"))]
 impl KeyStore for SystemKeyring {
     fn get(&self) -> Result<Option<[u8; KEY_LEN]>> {
         run_async(async {
@@ -575,6 +639,21 @@ mod tests {
             *self.key.borrow_mut() = None;
             Ok(())
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "writes a throwaway item to the login Keychain"]
+    fn keychain_round_trips_overwrites_and_deletes() {
+        const ACCOUNT: &str = "test-vault";
+        keychain::delete(ACCOUNT).unwrap();
+        assert_eq!(keychain::get(ACCOUNT).unwrap(), None);
+        for key in [[7; KEY_LEN], [9; KEY_LEN]] {
+            keychain::set(ACCOUNT, &key).unwrap();
+            assert_eq!(keychain::get(ACCOUNT).unwrap(), Some(key));
+        }
+        keychain::delete(ACCOUNT).unwrap();
+        assert_eq!(keychain::get(ACCOUNT).unwrap(), None);
     }
 
     #[test]

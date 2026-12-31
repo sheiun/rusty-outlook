@@ -38,12 +38,13 @@ const SERVICE_PREFER: &str =
 const ATTACHMENTS_ORIGIN: &str = "https://attachments.office.net";
 const DEFAULT_CLIENT_VERSION: &str = "20261211008.07";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const SIGNATURE_TIMEOUT: Duration = Duration::from_secs(6);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_JSON_BYTES: usize = 12 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
-const MAX_HTML_BODY_BYTES: usize = 256 * 1024;
-const MAX_HTML_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HTML_BODY_BYTES: usize = crate::html::MAX_FORMATTED;
+const MAX_HTML_TOTAL_BYTES: usize = MAX_JSON_BYTES;
 
 pub(super) struct HttpTransport<K: KeyStore> {
     rt: tokio::runtime::Runtime,
@@ -163,8 +164,14 @@ impl HttpTransport<SystemKeyring> {
             Some("select_account"),
             None,
         )?;
-        let capture =
-            Browser::interactive_pkce(cancelled.clone(), &authorize_url, &redirect_uri, false)?;
+        let (engine, binary) = crate::installed::find().ok_or(Error::Browser)?;
+        let capture = Browser::interactive_pkce(
+            (engine, &binary),
+            cancelled.clone(),
+            &authorize_url,
+            &redirect_uri,
+            false,
+        )?;
         let code = parse_callback(&capture.callback_url, &pkce.state)?;
         let origin = if outlook_origin(&capture.callback_url) {
             capture.callback_url.origin().ascii_serialization()
@@ -219,7 +226,9 @@ impl<K: KeyStore> HttpTransport<K> {
         let allowed_path = path.starts_with("/owa/startupdata.ashx?app=Mail")
             || path.starts_with("/owa/service.svc?action=")
             || path.starts_with("/owa/service.svc/s/GetFileAttachment?")
-            || path.starts_with("/compliancepolicy/api/v1.0/user/label?");
+            || path.starts_with("/compliancepolicy/api/v1.0/user/label?")
+            || path == crate::directory::SUGGESTIONS
+            || crate::signature::allowed(path);
         if !allowed_path {
             return Err(Error::Protocol);
         }
@@ -263,13 +272,15 @@ impl<K: KeyStore> HttpTransport<K> {
         let action = request["action"].as_str().ok_or(Error::Protocol)?;
         let path = request["path"].as_str().ok_or(Error::Protocol)?;
         let download = action == "GetFileAttachment";
-        let is_get = download || action == "GetUserLabels";
+        let is_get = download || matches!(action, "GetUserLabels" | "GetSignature");
         let url = self.validated_url(path, download)?;
         let compose = request["compose"].as_bool().unwrap_or(false);
         let timeout = if download || action == "CreateAttachment" {
             TRANSFER_TIMEOUT
         } else if action == "StartupData" {
             STARTUP_TIMEOUT
+        } else if action == "GetSignature" {
+            SIGNATURE_TIMEOUT
         } else {
             REQUEST_TIMEOUT
         };
@@ -404,6 +415,9 @@ impl<K: KeyStore> HttpTransport<K> {
             }
 
             let mut data: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Protocol)?;
+            if matches!(action, "GetSignature" | "GetPeopleFilters") && data.is_array() {
+                data = json!({ "value": data });
+            }
             if !data.is_object() {
                 return Err(Error::Protocol);
             }
@@ -562,7 +576,9 @@ impl<K: KeyStore> Transport for HttpTransport<K> {
         let req = request.request()?;
         let is_read = matches!(
             request,
-            wire::compose::Operation::Inspect(_) | wire::compose::Operation::Download(_)
+            wire::compose::Operation::Inspect(_)
+                | wire::compose::Operation::InspectFormatted(_)
+                | wire::compose::Operation::Download(_)
         );
         self.dispatch(req, status_error, is_read)
     }
@@ -628,6 +644,14 @@ impl<K: KeyStore> Transport for HttpTransport<K> {
             // blocking native submission under ADR 0017.
             Err(_) => Ok(None),
         }
+    }
+
+    fn signature(&mut self, path: &str) -> Result<Value> {
+        // Outlook keeps signature bodies apart from ordinary settings.
+        let large = path.contains("/account?").to_string();
+        let request = json!({"action":"GetSignature","path":path,
+            "headers":{"x-islargesetting":large}});
+        self.dispatch(request, status_error, false)
     }
 
     fn calendar(&mut self, request: Value, is_write: bool) -> Result<Value> {
@@ -750,7 +774,10 @@ fn sanitize_node(node: &mut Value, reads_messages: bool, compose: bool, html_bud
                 return;
             }
             let is_message = map.get("ItemId").is_some_and(|v| !v.is_null())
-                && map.get("__type").and_then(Value::as_str) == Some("Message:#Exchange");
+                && map
+                    .get("__type")
+                    .and_then(Value::as_str)
+                    .is_some_and(wire::is_mail);
             for key in ["UniqueBody", "NormalizedBody", "Body"] {
                 if key == "Body" && !compose {
                     continue;
@@ -877,6 +904,8 @@ mod tests {
                     format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{items_json}", items_json.len()),
                     format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{startup_json}", startup_json.len()),
                     "HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"a.bin\"\r\nContent-Length: 3\r\nConnection: close\r\n\r\n\x00\x01\x02".into(),
+                    // 11: signature settings, an array without an envelope
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]".into(),
                 ];
                 for reply in replies {
                     let (mut stream, _) = listener.accept().await.unwrap();
@@ -952,13 +981,21 @@ mod tests {
             .unwrap();
         assert_eq!(file["Content"], BASE64_STANDARD.encode([0u8, 1, 2]));
 
+        let path = crate::signature::body_path("Lab a&b");
+        let settings = service.transport.signature(&path).unwrap();
+        assert_eq!(settings, json!({"value":[]}));
+
         // Vault has rotated refresh token + OWA cookie persisted.
         let persisted = service.transport.vault.load().unwrap().unwrap();
         assert_eq!(persisted.refresh_token, "rotated-refresh-token");
         assert!(persisted.cookies.iter().any(|c| c.name == "OWAAppIdType"));
 
         let seen = service.transport.rt.block_on(server).unwrap();
-        assert_eq!(seen.len(), 10);
+        assert_eq!(seen.len(), 11);
+        assert!(seen[10].starts_with(
+            "GET /ows/v1/OutlookCloudSettings/settings/account?settingname=Lab%20a%26b HTTP/"
+        ));
+        assert!(seen[10].contains("x-islargesetting: true"));
         assert!(seen[0].contains("authorization: Bearer initial-access-token"));
         assert!(seen[0].contains("action: StartupData"));
         // After StartupData set OWAAppIdType=1, FindConversation sent it!

@@ -363,6 +363,11 @@ inspected.
   `UpdateItem` (`SendAndSaveCopy`) set extended properties
   `X-MS-Exchange-Organization-ModifySensitivityLabel`, `msip_labels` and
   `InformationProtectionLabelId`.
+- **Signatures.** On 2026-12-28 `GET /ows/v1/OutlookCloudSettings/settings/`
+  with `settingname` returned an array holding `Roaming_New_Signature` and
+  `Roaming_Reply_Signature`, whose values name a signature. The `account` path
+  with that name and `x-islargesetting: true` returned its `htm` and `txt`
+  parts under `roaming_signature_list`. Without that header it returned 404.
 - **Directory and people search.** `POST /search/api/v1/suggestions` with
   `Scenario: {"Name": "owa.react.compose"}`, `EntityType: "People"` and
   `Provenances: ["Mailbox", "Directory"]` returned `Groups[].Suggestions[]`
@@ -392,7 +397,8 @@ evidence. An HTTP success alone does not establish that every item succeeded.
 | Move and delete | Static conversation move uses `ApplyConversationAction` with `Move`. Item deletion has a separate `DeleteItem` path. | Archive destination, item versus thread scope, undo and restore. |
 | Search | Static initialization and suggestion paths. | Full mailbox query, result ranking, filters and continuation. |
 | Notifications | Observed `SubscribeToNotification` requests and an October notification channel response with no event data. Static code contains multiple transports. | Active transport, event payloads, renewal and missed events. |
-| Calendar | Observed `GetCalendarView`, `GetCalendarEvent`, `ExpandCalendarEvent` and `RespondToCalendarEvent`. | Recurring exceptions, new events, updates, cancellation and response delivery. |
+| Calendar | Observed `GetCalendarView`, `GetCalendarEvent`, `ExpandCalendarEvent` and `RespondToCalendarEvent`. Meeting requests, cancellations and answers in a conversation carry their times, place and calendar item. | Recurring exceptions, new events, updates, cancellation and response delivery. |
+| Directory | Observed people suggestions, rooms through `GetPeopleFilters` and `FindPeople`, and `GetUserAvailabilityInternal` with merged availability. `GetRooms` failed. | Large room lists and calendars of other organizations. |
 
 ## Parsing and consistency
 

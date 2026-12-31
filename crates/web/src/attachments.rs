@@ -59,6 +59,102 @@ pub fn safe_name(value: &str) -> String {
     }
 }
 
+/// Documents and images that a viewer opens. Never programs, scripts, disk
+/// images, archives, web pages or macro-enabled documents.
+const OPENABLE: [&str; 28] = [
+    "pdf", "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp", "heic", "txt", "csv", "log",
+    "md", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "pages",
+    "numbers", "key", "dxf",
+];
+
+pub fn openable(name: &str) -> bool {
+    Path::new(&safe_name(name))
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| OPENABLE.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+fn opened_root() -> Option<PathBuf> {
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    let base = if cfg!(target_os = "macos") {
+        home().map(|h| h.join("Library/Caches"))
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| home().map(|h| h.join(".cache")))
+    };
+    base.filter(|p| p.is_absolute())
+        .map(|p| p.join("rusty-outlook/attachments"))
+}
+
+/// A new private path for viewing an attachment without choosing a location.
+pub fn open_destination(name: &str) -> Option<PathBuf> {
+    open_destination_in(&opened_root()?, name)
+}
+
+fn open_destination_in(root: &Path, name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(root)
+        .ok()?;
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(root)
+        .ok()?;
+    Some(dir.keep().join(safe_name(name)))
+}
+
+/// A viewing copy of a picture that a page holds, named by its content.
+pub fn save_picture(source: &str) -> Option<PathBuf> {
+    save_picture_in(&opened_root()?, source)
+}
+
+fn save_picture_in(root: &Path, source: &str) -> Option<PathBuf> {
+    let (kind, data) = source.strip_prefix("data:")?.split_once(',')?;
+    if data.len() > MAX_DOWNLOAD_B64 || !kind.ends_with(";base64") {
+        return None;
+    }
+    let bytes = BASE64_STANDARD.decode(data).ok()?;
+    let kind = formatted::picture(&bytes)?.strip_prefix("image/")?;
+    let path = open_destination_in(root, &format!("Picture.{kind}"))?;
+    matches!(
+        publish(&path, &bytes, &|| false),
+        TransferResult::Downloaded
+    )
+    .then_some(path)
+}
+
+pub fn for_viewing(path: &Path) -> bool {
+    opened_root().is_some_and(|root| path.starts_with(root))
+}
+
+/// Removes the copies made for viewing. These are not encrypted, so they are
+/// cleared at the next launch and on sign-out.
+pub fn clear_opened() {
+    if let Some(root) = opened_root() {
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// Mark a download as coming from the internet, so that Gatekeeper and Office
+/// apply their protections when it is opened.
+#[cfg(target_os = "macos")]
+fn quarantine(path: &Path) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    rustix::fs::setxattr(
+        path,
+        "com.apple.quarantine",
+        format!("0081;{now:08x};Rusty Outlook;").as_bytes(),
+        rustix::fs::XattrFlags::empty(),
+    )
+    .is_ok()
+}
+
 fn upload_file(path: &Path) -> std::result::Result<(String, Vec<u8>), TransferResult> {
     use rustix::fs::{Mode, OFlags, open};
     let name = path
@@ -101,6 +197,12 @@ fn publish(path: &Path, bytes: &[u8], cancel: &impl Fn() -> bool) -> TransferRes
         return TransferResult::Failed;
     };
     if file.write_all(bytes).is_err() || file.as_file().sync_all().is_err() {
+        return TransferResult::Failed;
+    }
+    // Viewing relies on the mark. A saved file may be on a volume without
+    // extended attributes, where saving must still work.
+    #[cfg(target_os = "macos")]
+    if !quarantine(file.path()) && for_viewing(path) {
         return TransferResult::Failed;
     }
     if cancel() {
@@ -216,7 +318,7 @@ impl<T: Transport> Service<T> {
                 Transfer::Upload(s, _) | Transfer::Remove(s, _) => s,
             };
             let folder = startup.folder_for(FolderRole::Drafts)?;
-            if self.current_draft(&saved.version, folder)? != *saved {
+            if self.current_draft(saved, folder)? != *saved {
                 return Err(Error::Checkpoint);
             }
             let mut expected = saved.attachments.clone();
@@ -232,12 +334,21 @@ impl<T: Transport> Service<T> {
                     if expected.len() >= 100 {
                         return Ok(TransferResult::Size);
                     }
+                    let placed = saved.draft.formatted
+                        && saved
+                            .draft
+                            .looks
+                            .pictures(&saved.draft.body)
+                            .any(|picture| picture == name);
                     dispatched = true;
-                    let data =
-                        self.transport
-                            .compose(Operation::Upload(&saved.version, &name, &bytes))?;
+                    let data = self.transport.compose(Operation::Upload(
+                        &saved.version,
+                        &name,
+                        &bytes,
+                        placed,
+                    ))?;
                     let (_, key) = file_id(&data, "CreateAttachment")?;
-                    Some((key, name))
+                    Some((key, name, placed))
                 }
                 Transfer::Remove(_, id) => {
                     if !belongs(&expected, id) {
@@ -254,15 +365,17 @@ impl<T: Transport> Service<T> {
                 }
                 Transfer::Download(..) => unreachable!(),
             };
-            let fresh = self.read_draft(&saved.version.item, folder)?;
+            let fresh = self.read_draft(&saved.version.item, folder, saved.draft.formatted)?;
             let mut remaining = fresh.attachments.clone();
-            if let Some((key, name)) = added {
+            if let Some((key, name, placed)) = added {
                 if !belongs(&remaining, &key) {
                     return Err(Error::Checkpoint);
                 }
-                remaining.retain(|a| a.id.as_ref() != Some(&key) || a.name != name || a.inline);
+                remaining.retain(|a| {
+                    a.id.as_ref() != Some(&key) || a.name != name || a.inline != placed
+                });
             }
-            if fresh.draft != saved.draft || remaining != expected {
+            if fresh.draft != saved.draft || remaining != expected || !fresh.same_original(saved) {
                 return Err(Error::Checkpoint);
             }
             self.verify()?;
@@ -304,6 +417,69 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_pictures_are_named_by_their_content() {
+        let root = tempfile::tempdir().unwrap();
+        let save = |kind: &str, bytes: &[u8]| {
+            let source = format!("data:{kind};base64,{}", BASE64_STANDARD.encode(bytes));
+            save_picture_in(root.path(), &source)
+        };
+        let path = save("image/svg+xml", b"\x89PNG\r\n\x1a\nrest").unwrap();
+        assert_eq!(path.file_name().unwrap(), "Picture.png");
+        assert_eq!(std::fs::read(&path).unwrap(), b"\x89PNG\r\n\x1a\nrest");
+        assert!(openable("Picture.jpeg") && openable("Picture.webp"));
+        assert!(save("image/png", b"<svg onload='x()'/>").is_none());
+        for source in ["https://a.invalid/x.png", "data:image/png,x", "data:", ""] {
+            assert!(save_picture_in(root.path(), source).is_none(), "{source}");
+        }
+    }
+
+    #[test]
+    fn only_documents_open_and_viewing_paths_are_private_and_unique() {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["plan.PDF", "a.b.docx", "../image001.jpg"] {
+            assert!(openable(name), "{name}");
+        }
+        for name in [
+            "run.command",
+            "a.pdf.app",
+            "x.sh",
+            "x.dmg",
+            "x.html",
+            "x.docm",
+            "x.zip",
+            "pdf",
+            "",
+        ] {
+            assert!(!openable(name), "{name}");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().join("attachments");
+        let first = open_destination_in(&root, "../plan.pdf").unwrap();
+        let second = open_destination_in(&root, "plan.pdf").unwrap();
+        assert!(first != second && first.starts_with(&root));
+        assert_eq!(first.file_name().unwrap(), "plan.pdf");
+        let mode = first
+            .parent()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert!(matches!(
+            publish(&first, b"x", &|| false),
+            TransferResult::Downloaded
+        ));
+        #[cfg(target_os = "macos")]
+        {
+            let mut mark = [0u8; 64];
+            let n = rustix::fs::getxattr(&first, "com.apple.quarantine", &mut mark[..]).unwrap();
+            assert!(mark[..n].starts_with(b"0081;"));
+        }
+    }
+
     #[test]
     fn downloads_are_private_and_never_replace_existing_files() {
         use std::os::unix::fs::PermissionsExt;

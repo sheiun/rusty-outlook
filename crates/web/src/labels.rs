@@ -196,7 +196,7 @@ impl SensitivityLabel {
     }
 }
 
-fn extended_update(uri: Value, value: String) -> Value {
+pub(crate) fn extended_update(uri: Value, value: String) -> Value {
     json!({
         "__type": "SetItemField:#Exchange",
         "Path": uri,

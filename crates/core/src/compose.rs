@@ -1,6 +1,6 @@
 //! Plain-text composition and validation shared by the editor and service.
-use crate::{Item, ItemId, MessageDetails, ReadingText};
-use std::collections::HashSet;
+use crate::{Item, ItemId, MessageDetails, ReadingText, Recipient};
+use std::{collections::HashSet, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Response {
@@ -17,6 +17,14 @@ pub struct Draft {
     pub bcc: String,
     pub subject: String,
     pub body: String,
+    /// Formatting of `body`. Only a formatted message can keep it.
+    pub looks: crate::look::Looks,
+    /// The option this reply votes for, exactly as the sender wrote it.
+    pub vote: Option<String>,
+    /// The server keeps the original below `body` in its sender's format.
+    pub formatted: bool,
+    /// Markup kept between `body` and the original of a formatted message.
+    pub signature: Option<Arc<str>>,
 }
 
 /// Only use explicit mailbox addresses. A display name, even one that
@@ -130,7 +138,14 @@ fn recipients(details: &MessageDetails, kind: Response, own: &str) -> (String, S
 }
 
 impl Draft {
-    pub fn respond(kind: Response, item: &Item, subject: &str, own: &str) -> Option<Self> {
+    /// `sent` is the original date as shown to the recipient.
+    pub fn respond(
+        kind: Response,
+        item: &Item,
+        original: &str,
+        sent: Option<&str>,
+        own: &str,
+    ) -> Option<Self> {
         let text = match item.reading_text() {
             ReadingText::Unique(s) | ReadingText::Normalized(s) => {
                 item.alternate_text().unwrap_or(s)
@@ -142,25 +157,17 @@ impl Draft {
             Response::Reply | Response::ReplyAll => "Re:",
             Response::Forward => "Fw:",
         };
-        let mut subject = single_line(subject);
+        let mut subject = single_line(original);
         if !subject
             .get(..prefix.len())
             .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
         {
             subject = format!("{prefix} {subject}");
         }
-        let sender = item
-            .details
-            .from
-            .as_deref()
-            .or(item.sender.as_deref())
-            .unwrap_or("Unknown sender");
-        let mut body = format!("\n\n{} wrote\n", single_line(sender));
-        for line in text.lines() {
-            body.push_str("> ");
-            body.push_str(line);
-            body.push('\n');
-        }
+        let body = format!(
+            "\n\n{}",
+            quote(item.sender.as_deref(), &item.details, original, sent, text)
+        );
         Some(Self {
             reference: Some((kind, item.id.clone())),
             to,
@@ -172,6 +179,93 @@ impl Draft {
     }
 }
 
+impl Draft {
+    /// A vote is a reply to the sender that names the chosen option.
+    pub fn vote(
+        option: &str,
+        item: &Item,
+        original: &str,
+        sent: Option<&str>,
+        own: &str,
+    ) -> Option<Self> {
+        let mut draft = Self::respond(Response::Reply, item, original, sent, own)?;
+        let mut topic = original.trim();
+        while let Some(rest) = ["re:", "fw:", "fwd:"].iter().find_map(|prefix| {
+            topic
+                .get(..prefix.len())
+                .filter(|start| start.eq_ignore_ascii_case(prefix))
+                .map(|_| topic[prefix.len()..].trim_start())
+        }) {
+            topic = rest;
+        }
+        draft.subject = single_line(&format!("{option}: {topic}"));
+        draft.vote = Some(option.to_owned());
+        Some(draft)
+    }
+}
+
+/// The line Outlook puts above the original in plain-text responses.
+const DIVIDER: &str = "________________________________";
+
+/// Where the quoted original starts in a response body, if it is still there.
+pub fn quoted_history(body: &str) -> Option<usize> {
+    body.match_indices(DIVIDER)
+        .map(|(index, _)| index)
+        .find(|index| {
+            (*index == 0 || body[..*index].ends_with('\n'))
+                && body[index + DIVIDER.len()..].starts_with("\nFrom: ")
+        })
+}
+
+fn quote(
+    sender: Option<&str>,
+    details: &MessageDetails,
+    subject: &str,
+    sent: Option<&str>,
+    text: &str,
+) -> String {
+    let sender = Recipient {
+        name: sender.map(String::from),
+        address: details.from.clone(),
+    };
+    let sender = match single_line(&sender.to_string()) {
+        name if name.is_empty() => "Unknown sender".to_owned(),
+        name => name,
+    };
+    let people = |list: &Option<Vec<Recipient>>| {
+        let list = list.as_deref().unwrap_or_default();
+        single_line(
+            &list
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    };
+    let mut quote = format!("{DIVIDER}\nFrom: {sender}\n");
+    for (label, value) in [
+        ("Sent", sent.unwrap_or_default().to_owned()),
+        ("To", people(&details.to)),
+        ("Cc", people(&details.cc)),
+        ("Subject", single_line(subject)),
+    ] {
+        if !value.is_empty() {
+            quote.push_str(&format!("{label}: {value}\n"));
+        }
+    }
+    // Text made from HTML often has long runs of empty lines.
+    let mut blank = true;
+    quote.push('\n');
+    for line in text.trim().lines().map(str::trim_end) {
+        if !line.is_empty() || !blank {
+            quote.push_str(line);
+            quote.push('\n');
+        }
+        blank = line.is_empty();
+    }
+    quote
+}
+
 fn single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -179,7 +273,71 @@ fn single_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Recipient;
+
+    #[test]
+    fn a_vote_replies_to_the_sender_and_names_the_option() {
+        let mut thread = crate::Thread::default();
+        thread.merge([Ok(crate::ItemUpdate {
+            id: "poll".parse().unwrap(),
+            folder: None,
+            details: MessageDetails {
+                from: Some("mia@example.invalid".into()),
+                to: people(&["alex@example.invalid", "sam@example.invalid"]),
+                ..Default::default()
+            },
+            sender: Some("Mia Lee".into()),
+            received_at: None,
+            preview: None,
+            unique_body: crate::Change::Set(crate::Body::Text("Keep it?".into())),
+            normalized_body: crate::Change::Omitted,
+        })]);
+        let vote = Draft::vote(
+            "不參加",
+            &thread.items()[0],
+            "RE: Fw: 2027 Picnic",
+            None,
+            "alex@example.invalid",
+        )
+        .unwrap();
+        assert_eq!(vote.subject, "不參加: 2027 Picnic");
+        assert_eq!(
+            (vote.to.as_str(), vote.cc.as_str()),
+            ("mia@example.invalid", "")
+        );
+        assert_eq!(vote.vote.as_deref(), Some("不參加"));
+    }
+
+    #[test]
+    fn responses_quote_like_outlook_plain_text() {
+        let details = MessageDetails {
+            from: Some("mia@example.invalid".into()),
+            to: people(&["alex@example.invalid", "sam@example.invalid"]),
+            ..Default::default()
+        };
+        let text = quote(
+            Some("Mia Lee"),
+            &details,
+            "Floor\nplan",
+            Some("2026-12-23 18:00"),
+            "Hi 小安,\r\n\r\n \r\n\r\n謝謝!  \r\n\r\n",
+        );
+        assert_eq!(
+            text,
+            "________________________________\nFrom: Mia Lee <mia@example.invalid>\n\
+             Sent: 2026-12-23 18:00\nTo: alex@example.invalid; sam@example.invalid\n\
+             Subject: Floor plan\n\nHi 小安,\n\n謝謝!\n"
+        );
+        assert_eq!(quoted_history(&format!("早安\n\n{text}")), Some(8));
+        assert_eq!(
+            quoted_history("a ________________________________\nFrom: b"),
+            None
+        );
+        assert_eq!(
+            quoted_history("________________________________\nmine"),
+            None
+        );
+    }
+
     #[test]
     fn delivery_requires_complete_unambiguous_smtp_addresses() {
         let mut draft = Draft::default();

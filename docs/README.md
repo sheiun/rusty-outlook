@@ -46,6 +46,17 @@ describes contribution and verification boundaries.
 - [ADR 0018 — Encrypt live mailbox snapshots for offline access](adr/0018-protected-mailbox-cache.md)
 - [ADR 0019 — Render structured synthetic mail with native controls](adr/0019-inert-rich-mail-showcase.md)
 - [ADR 0020 — Store the active mailbox cache in SQLCipher](adr/0020-sqlcipher-mailbox-cache.md)
+- [ADR 0021 — Sign in with the default browser program](adr/0021-default-browser-sign-in.md)
+- [ADR 0022 — Show formatted mail in an isolated system web view](adr/0022-formatted-mail-in-system-web-view.md)
+- [ADR 0023 — Keep the original format in responses](adr/0023-responses-keep-the-original-format.md)
+- [ADR 0024 — Announce new Inbox mail by polling](adr/0024-new-mail-notifications.md)
+- [ADR 0025 — Offer commands in system context menus](adr/0025-context-menus.md)
+- [ADR 0026 — Use the signatures kept by Outlook](adr/0026-outlook-signatures.md)
+- [ADR 0027 — Plan and answer meetings in local time](adr/0027-calendar-and-meetings.md)
+- [ADR 0028 — Format typed text and place pictures in it](adr/0028-formatting-and-placed-pictures.md)
+- [ADR 0029 — Offer AI help without giving AI control](adr/0029-ai-help-and-agent-access.md)
+- [ADR 0030 — Make overviews of new mail at planned times](adr/0030-planned-mail-overviews.md)
+- [ADR 0031 — Enlarge pictures in messages](adr/0031-enlarge-pictures-in-messages.md)
 
 ## Contracts
 

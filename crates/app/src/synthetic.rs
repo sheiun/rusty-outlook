@@ -146,6 +146,11 @@ impl Provider {
         let mut mail = demo::mailbox(self.config.second);
         if self.config.scenario == Scenario::Showcase && !self.config.second {
             demo::populate_showcase(&mut mail);
+            #[cfg(feature = "desktop")]
+            demo::invite(
+                &mut mail,
+                demo::ShowcaseCalendar::new(jiff::Zoned::now().date()).invitation(),
+            );
         }
         mail
     }

@@ -35,6 +35,20 @@ fn review_destination(url: &Url) -> Url {
     url.clone()
 }
 
+/// A destination the reader clicked in a formatted message, where a label
+/// can hide it. The prompt shows the full address before anything opens.
+#[cfg(target_os = "macos")]
+pub(super) fn clicked_destination(value: &str) -> Option<Url> {
+    let url = Url::parse(value).ok().filter(|url| {
+        value.len() <= 8192
+            && matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })?;
+    Some(review_destination(&url))
+}
+
 fn links(text: &str) -> Vec<(Range<usize>, Url)> {
     let mut result = Vec::new();
     let mut end = 0;
@@ -142,7 +156,7 @@ impl Reader {
                         "Open this link in your browser?"
                     }),
             )
-            .child(div().child(url.domain().unwrap_or_default().to_owned()))
+            .child(div().child(url.host_str().unwrap_or_default().to_owned()))
             .child(self.detail(if self.config.is_some() {
                 "Demo links stay inside Rusty Outlook.".into()
             } else {
@@ -164,6 +178,18 @@ impl Reader {
                         "Cancel",
                         |this, cx| {
                             this.review_link = None;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.read_button(
+                        "copy-link",
+                        "Copy link",
+                        |this, cx| {
+                            if let Some(url) = this.review_link.take() {
+                                let link = url.as_str().to_owned();
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
+                            }
                             cx.notify();
                         },
                         cx,
@@ -214,6 +240,23 @@ mod tests {
             "abc=https://example.invalid",
         ] {
             assert!(links(text).is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn clicked_links_open_only_web_addresses_without_credentials() {
+        for good in ["http://intranet.invalid:8080/a", "https://10.0.0.1/x"] {
+            assert_eq!(clicked_destination(good).unwrap().as_str(), good);
+        }
+        for bad in [
+            "https://name@host.invalid/",
+            "file:///etc/hosts",
+            "mailto:a@b.invalid",
+            "javascript:x()",
+            "about:blank#top",
+        ] {
+            assert!(clicked_destination(bad).is_none(), "{bad}");
         }
     }
 

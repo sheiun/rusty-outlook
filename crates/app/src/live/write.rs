@@ -35,7 +35,9 @@ impl Mutation {
                 }
             }
             Self::Move(change) => {
-                mail.invalidate_thread(&change.conversation);
+                for id in &change.conversations {
+                    mail.invalidate_thread(id);
+                }
                 mail.restore_view(&change.destination, Vec::new(), Default::default());
                 Action::Refresh(None)
             }
@@ -67,10 +69,13 @@ impl Mutation {
             }),
             Self::Move(change) => {
                 let origin = mail.active_folder().ok_or(Error::Identity)?;
-                let absent = origin.index_of(&change.conversation).is_none();
+                let ids = &change.conversations;
+                let absent = ids.iter().all(|id| origin.index_of(id).is_none());
                 let id = origin.id.clone();
                 let page = source.page(&change.destination, &Position::Offset(0))?;
-                let present = page.rows.iter().any(|r| r.id == change.conversation);
+                let present = ids
+                    .iter()
+                    .all(|id| page.rows.iter().any(|row| row.id == *id));
                 if !mail.select_folder(&change.destination) {
                     return Err(Error::Identity);
                 }
@@ -79,7 +84,11 @@ impl Mutation {
                 // A long destination might not show the moved row on page
                 // one. Never fabricate confirmation or reuse old identifiers.
                 Ok(if absent && present {
-                    "Conversation moved"
+                    if ids.len() == 1 {
+                        "Conversation moved"
+                    } else {
+                        "Conversations moved"
+                    }
                 } else {
                     unknown
                 })
@@ -100,7 +109,7 @@ mod tests {
         assert!(mail.thread(&conversation).is_some());
         assert!(!mail.folder(&destination).unwrap().rows().is_empty());
         let action = Mutation::Move(MoveConversation {
-            conversation: conversation.clone(),
+            conversations: vec![conversation.clone()],
             destination: destination.clone(),
             role: outlook_web::FolderRole::Archive,
         });

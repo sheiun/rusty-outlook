@@ -1,12 +1,14 @@
 //! One serial worker owns the provider, mailbox and optional synthetic store.
 //! Cancellation closes a live pipe on shutdown. Switching views supersedes
 //! outstanding work without interrupting a framed Chromium response.
+mod arrivals;
 mod retention;
 mod write;
 use crate::{
     demo,
     synthetic::{Config, Failure, Provider, Scenario},
 };
+pub use arrivals::Arrival;
 use outlook_core::{
     Change, ConversationId, FolderId, FolderUpdate, Item, ItemId, Mailbox, Page, PageOutcome,
     Position,
@@ -24,6 +26,11 @@ use std::{
 };
 pub use write::Mutation;
 
+/// How often an idle session looks for new mail in the Inbox.
+const WATCH: Duration = Duration::from_secs(60);
+/// How often it reads the coming events for reminders.
+const UPCOMING: Duration = Duration::from_secs(300);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     OpenInbox,
@@ -35,6 +42,8 @@ pub enum Action {
     Thread(ConversationId),
     Message(ConversationId, ItemId),
     Retry(ConversationId, ItemId),
+    /// Formatted bodies for display. Never part of the mailbox or its caches.
+    Formatted(ConversationId, Vec<ItemId>),
     Refresh(Option<ConversationId>),
 }
 
@@ -48,6 +57,7 @@ pub struct Mode {
     // These references and bodies belong only to this startup page.
     pub messages: Arc<HashMap<ConversationId, InboxMessage>>,
     pub label_policy: Option<Arc<outlook_web::LabelPolicy>>,
+    pub signatures: outlook_web::Signatures,
 }
 
 #[derive(Clone)]
@@ -81,6 +91,7 @@ impl Mode {
                     && matches!(self.messages.get(id), Some(InboxMessage::Available(key)) if key == item)
             }
             Action::Retry(..) => self.access.items != Access::Unavailable,
+            Action::Formatted(..) => !self.startup_page && self.access.lists == Access::Verified,
             Action::Refresh(_) => true,
         }
     }
@@ -96,6 +107,15 @@ pub enum Update {
     Transfer(u64, outlook_web::TransferResult),
     Draft(u64, Box<outlook_web::DraftResult>),
     Calendar(u64, Box<outlook_web::CalendarResult>),
+    Formatted(Box<outlook_web::Formatted>),
+    FormattedDone(u64, Vec<ItemId>),
+    /// New unread mail, whatever folder is displayed.
+    Arrived(Vec<Arrival>),
+    Signatures(outlook_web::Signatures),
+    /// The answer to a background lookup, or nothing when it was refused.
+    Found(Box<(outlook_web::Lookup, Option<outlook_web::Found>)>),
+    /// Events of the next two days, for reminders.
+    Upcoming(Vec<outlook_core::calendar::CalendarEvent>),
     SigningIn,
     Snapshot {
         serial: u64,
@@ -135,6 +155,7 @@ impl Cancellation {
 
 pub struct Worker {
     commands: mpsc::Sender<Request>,
+    lookups: mpsc::Sender<outlook_web::Lookup>,
     cancel: Arc<Cancellation>,
     join: Option<thread::JoinHandle<()>>,
 }
@@ -145,11 +166,12 @@ impl Worker {
         interactive: bool,
     ) -> (Self, async_channel::Receiver<Update>) {
         let (commands, incoming) = mpsc::channel();
+        let (lookups, asked) = mpsc::channel();
         let (updates, receiver) = async_channel::unbounded();
         let cancel = Arc::new(Cancellation::default());
         let stop = cancel.clone();
         let join = thread::spawn(move || {
-            if let Err(error) = run(config, interactive, &stop, incoming, &updates) {
+            if let Err(error) = run(config, interactive, &stop, (incoming, asked), &updates) {
                 if config.is_none()
                     && matches!(
                         error,
@@ -167,11 +189,17 @@ impl Worker {
         (
             Self {
                 commands,
+                lookups,
                 cancel,
                 join: Some(join),
             },
             receiver,
         )
+    }
+
+    /// Reads beside the displayed work. It neither replaces nor delays it.
+    pub fn look_up(&self, lookup: outlook_web::Lookup) {
+        let _ = self.lookups.send(lookup);
     }
 
     pub fn invalidate(&self) -> u64 {
@@ -326,7 +354,11 @@ impl Source {
         let mut status = "Up to date";
         let current = || cancel.current(request.serial);
         match &request.action {
-            Action::Write(_) | Action::Draft(_) | Action::Transfer(_) | Action::Calendar(_) => {
+            Action::Write(_)
+            | Action::Draft(_)
+            | Action::Transfer(_)
+            | Action::Calendar(_)
+            | Action::Formatted(..) => {
                 return Err(Error::Protocol);
             } // Never enter the retry loop.
             Action::OpenInbox => {
@@ -526,7 +558,7 @@ fn run(
     config: Option<Config>,
     interactive: bool,
     cancel: &Cancellation,
-    commands: mpsc::Receiver<Request>,
+    (commands, lookups): (mpsc::Receiver<Request>, mpsc::Receiver<outlook_web::Lookup>),
     updates: &async_channel::Sender<Update>,
 ) -> Result<(), Error> {
     let mut protected_cache = if config.is_none() {
@@ -587,6 +619,7 @@ fn run(
         let mut mode = Mode {
             startup_page,
             access,
+            signatures: demo::signatures(),
             ..Default::default()
         };
         if startup_page {
@@ -677,8 +710,21 @@ fn run(
     if config.is_none() && !cancel.stop.load(Ordering::Acquire) {
         report(connection_description(mode.startup_page));
     }
+    if let Source::Browser(session) = &mut source
+        && !mode.startup_page
+    {
+        // Loaded after the Inbox is shown, since only writing needs them.
+        mode.signatures = session.signatures()?;
+        let _ = updates.send_blocking(Update::Signatures(mode.signatures.clone()));
+    }
     let mut checked = Instant::now();
     let mut verified = checked;
+    let mut watched = checked;
+    let mut watch = matches!(source, Source::Browser(_))
+        .then(|| mail.active_folder())
+        .flatten()
+        .map(|inbox| arrivals::Watch::new(inbox.id.clone(), inbox.rows()));
+    let mut reminded: Option<Instant> = None;
     let mut confirmed_recheck = false;
     let mut confirmed_text = false;
     let mut retention = retention::Retention::default();
@@ -686,6 +732,62 @@ fn run(
         .filter(|config| config.scenario == Scenario::Showcase)
         .map(|_| demo::ShowcaseCalendar::new(jiff::Zoned::now().date()));
     while !cancel.stop.load(Ordering::Acquire) {
+        let mut asked: Vec<_> = lookups.try_iter().collect();
+        // Only the latest form of a name being typed still matters.
+        let typed: Vec<_> = asked
+            .iter()
+            .filter_map(|l| match l {
+                outlook_web::Lookup::People(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        asked.retain(|l| match l {
+            outlook_web::Lookup::People(name) => !typed
+                .iter()
+                .any(|later| later != name && later.starts_with(name.as_str())),
+            _ => true,
+        });
+        for lookup in asked {
+            if cancel.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let found = match &mut source {
+                Source::Browser(session) => match session.look_up(&lookup) {
+                    Ok(found) => Some(found),
+                    Err(Error::Expired | Error::Cancelled) => return Err(Error::Expired),
+                    Err(error) if lookup.reads_mailbox() && ends_session(error) => {
+                        return Err(error);
+                    }
+                    Err(_) => None,
+                },
+                Source::OfflineCache => None,
+                Source::Synthetic(provider) => match &lookup {
+                    outlook_web::Lookup::Page(folder, 0) => provider
+                        .fixture()
+                        .folder(folder)
+                        .map(|folder| outlook_web::Found::Page(folder.rows().to_vec())),
+                    outlook_web::Lookup::Page(..) => Some(outlook_web::Found::Page(Vec::new())),
+                    outlook_web::Lookup::Conversation(id) => provider
+                        .fixture()
+                        .thread(id)
+                        .map(|thread| outlook_web::Found::Conversation(Box::new(thread.clone()))),
+                    outlook_web::Lookup::Events { start, end } => {
+                        let range = outlook_web::CalendarCommand::LoadRange {
+                            start: start.clone(),
+                            end: end.clone(),
+                        };
+                        match showcase_calendar.as_mut().and_then(|c| c.apply(&range)) {
+                            Some(outlook_web::CalendarResult::Loaded { events, .. }) => {
+                                Some(outlook_web::Found::Events(events))
+                            }
+                            _ => None,
+                        }
+                    }
+                    other => demo::look_up(other),
+                },
+            };
+            let _ = updates.send_blocking(Update::Found(Box::new((lookup, found))));
+        }
         let mut request = match commands.recv_timeout(Duration::from_millis(100)) {
             Ok(request) => request,
             Err(RecvTimeoutError::Disconnected) => break,
@@ -695,9 +797,42 @@ fn run(
                         session.check()?;
                         checked = Instant::now();
                     }
+                    if let Some(watch) = &mut watch
+                        && watched.elapsed() >= WATCH
+                        && session.capabilities().lists == Access::Verified
+                    {
+                        watched = Instant::now();
+                        match session.page(&watch.inbox, &Position::Offset(0)) {
+                            Ok(page) => {
+                                verified = watched;
+                                let found = watch.arrivals(&page.rows);
+                                if !found.is_empty() {
+                                    let _ = updates.send_blocking(Update::Arrived(found));
+                                }
+                            }
+                            Err(error) if ends_session(error) => return Err(error),
+                            Err(_) => (),
+                        }
+                    }
+                    if watch.is_some() && reminded.is_none_or(|at| at.elapsed() >= UPCOMING) {
+                        reminded = Some(Instant::now());
+                        match session.calendar(&coming(jiff::Timestamp::now())) {
+                            Ok(outlook_web::CalendarResult::Loaded { events, .. }) => {
+                                let _ = updates.send_blocking(Update::Upcoming(events));
+                            }
+                            Err(error) if ends_session(error) => return Err(error),
+                            _ => (),
+                        }
+                    }
                     if verified.elapsed() >= Duration::from_secs(120) {
-                        session.verify()?;
+                        let result = session.verify();
                         verified = Instant::now();
+                        match result {
+                            // Unreachable is not a different mailbox. Nothing new
+                            // is shown until a check succeeds.
+                            Err(Error::RecheckFailed) => continue,
+                            result => result?,
+                        }
                         if !confirmed_recheck && !cancel.stop.load(Ordering::Acquire) {
                             report("Automatic mailbox identity check passed");
                             confirmed_recheck = true;
@@ -769,6 +904,7 @@ fn run(
                                 location: Some("Studio Room".into()),
                                 organizer: Some("Sam Rivera".into()),
                                 preview: "Synthetic demo meeting".into(),
+                                reminder: Some(15),
                             }],
                         }
                     }
@@ -780,6 +916,9 @@ fn run(
                     }
                 },
             };
+            if !matches!(result, outlook_web::CalendarResult::Loaded { .. }) {
+                reminded = None;
+            }
             let _ = updates.send_blocking(Update::Calendar(id, Box::new(result)));
             continue;
         }
@@ -796,6 +935,19 @@ fn run(
             })?;
             invalidate_file(&mut mail, &mode, task);
             let _ = updates.send_blocking(Update::Transfer(id, result));
+            continue;
+        }
+        if let Action::Formatted(conversation, items) = &request.action {
+            if let Source::Browser(session) = &mut source
+                && mode.permits(&request.action)
+            {
+                match load_formatted(session, conversation, items, || cancel.current(id), updates) {
+                    Err(e @ (Error::Expired | Error::Identity)) => return Err(e),
+                    Err(Error::Cancelled) => continue,
+                    _ => (),
+                }
+            }
+            let _ = updates.send_blocking(Update::FormattedDone(id, items.clone()));
             continue;
         }
         if let Action::Draft(command) = &request.action {
@@ -901,8 +1053,11 @@ fn run(
                         _ => "Could not open this message",
                     };
                     report(status);
-                    if let Source::Browser(session) = &mut source {
-                        session.verify()?;
+                    if let Source::Browser(session) = &mut source
+                        && let Err(error) = session.verify()
+                        && error != Error::RecheckFailed
+                    {
+                        return Err(error);
                     }
                     let _ = updates.send_blocking(Update::Stale(id, status));
                     break;
@@ -918,7 +1073,7 @@ fn run(
                     let _ = updates.send_blocking(Update::Stale(id, "Rate limited · Retry later"));
                     break;
                 }
-                Err(Error::Offline) => {
+                Err(Error::Offline | Error::RecheckFailed) => {
                     let _ = updates.send_blocking(Update::Stale(id, "Offline · Showing last sync"));
                     break;
                 }
@@ -980,6 +1135,56 @@ fn run(
     Ok(())
 }
 
+/// Reminders reach at most two days ahead. Start a little earlier, so an
+/// event that just began is still known.
+fn coming(now: jiff::Timestamp) -> outlook_web::CalendarCommand {
+    let at = |seconds: i64| {
+        jiff::Timestamp::from_second(now.as_second() + seconds)
+            .unwrap_or(now)
+            .strftime("%Y-%m-%dT%H:%M:%S")
+            .to_string()
+    };
+    outlook_web::CalendarCommand::LoadRange {
+        start: at(-900),
+        end: at(2 * 86_400),
+    }
+}
+
+/// Whether a background check shows that this mailbox may no longer be read.
+fn ends_session(error: Error) -> bool {
+    matches!(
+        error,
+        Error::Expired
+            | Error::Identity
+            | Error::AccessDenied
+            | Error::InteractionRequired
+            | Error::StartupUnauthorized
+            | Error::StartupExpired
+            | Error::Profile
+    )
+}
+
+/// Show each message as soon as its body arrives, then again with pictures.
+fn load_formatted(
+    session: &mut Session,
+    conversation: &ConversationId,
+    items: &[ItemId],
+    current: impl Fn() -> bool,
+    updates: &async_channel::Sender<Update>,
+) -> Result<(), Error> {
+    let messages = session.formatted(conversation, items)?;
+    for message in &messages {
+        let _ = updates.send_blocking(Update::Formatted(Box::new(message.clone())));
+    }
+    for mut message in messages {
+        if message.incomplete() {
+            session.formatted_images(&mut message, &current)?;
+            let _ = updates.send_blocking(Update::Formatted(Box::new(message)));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct Model {
     pub mail: Option<Mailbox>,
@@ -1008,6 +1213,7 @@ impl Model {
         match update {
             Update::SigningIn => self.status = "Complete sign-in in the Microsoft window.",
             Update::Failed(error) => self.reset(State::Failed(error)),
+            Update::Signatures(signatures) => self.mode.signatures = signatures,
             Update::Unavailable(reason) => {
                 self.reset(State::SignedOut);
                 self.status = match reason {
@@ -1150,7 +1356,7 @@ pub fn description(state: State) -> &'static str {
                 "Outlook returned an unsupported response. Mailbox access stopped."
             }
             Error::Browser => {
-                "The managed browser closed or could not start. Check your Chrome or Chromium installation."
+                "The managed browser closed or could not start. Check your Chrome, Chromium or Firefox installation."
             }
             Error::Profile => {
                 "The private profile is busy or unsafe to use. Close any other Rusty Outlook instance."
@@ -1179,7 +1385,7 @@ mod tests {
             mail: Some(mail),
             pending: Some(Action::Write(Mutation::Move(
                 outlook_web::MoveConversation {
-                    conversation: conversation.clone(),
+                    conversations: vec![conversation.clone()],
                     destination: destination.clone(),
                     role: outlook_web::FolderRole::Archive,
                 },

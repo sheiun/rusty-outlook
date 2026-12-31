@@ -4,7 +4,8 @@
 
 use outlook_core::{
     FolderId, ItemId,
-    calendar::{CalendarEvent, CalendarFolder, EventResponse, NewCalendarEvent, Rsvp},
+    calendar::{CalendarEvent, CalendarFolder, NewCalendarEvent, Rsvp},
+    directory::Person,
 };
 use serde_json::{Value, json};
 
@@ -33,7 +34,7 @@ pub enum CalendarResult {
     Created(ItemId),
 }
 
-fn cal_request(action: &str, body: Value) -> Value {
+pub(crate) fn cal_request(action: &str, body: Value) -> Value {
     json!({
         "action": action,
         "path": format!("/owa/service.svc?action={action}&app=Mail"),
@@ -121,14 +122,36 @@ fn respond_request(event: &ItemId, rsvp: Rsvp, notify: bool) -> Value {
     )
 }
 
+fn guests(people: &[Person]) -> Value {
+    people
+        .iter()
+        .map(|person| {
+            let name = if person.name.is_empty() {
+                &person.address
+            } else {
+                &person.name
+            };
+            json!({
+                "__type": "AttendeeType:#Exchange",
+                "Mailbox": {
+                    "__type": "EmailAddress:#Exchange",
+                    "Name": name,
+                    "EmailAddress": person.address,
+                    "RoutingType": "SMTP"
+                }
+            })
+        })
+        .collect()
+}
+
 fn create_request(event: &NewCalendarEvent) -> Value {
     let mut item = json!({
         "__type": "CalendarItem:#Exchange",
         "Subject": event.subject.trim(),
         "Start": event.start,
         "End": event.end,
-        "StartTimeZoneId": "UTC",
-        "EndTimeZoneId": "UTC",
+        "StartTimeZoneId": event.zone,
+        "EndTimeZoneId": event.zone,
         "IsAllDayEvent": false,
         "Sensitivity": "Normal",
         "Body": {
@@ -137,13 +160,45 @@ fn create_request(event: &NewCalendarEvent) -> Value {
             "Value": event.body
         }
     });
+    let mut places: Vec<Value> = event
+        .rooms
+        .iter()
+        .map(|room| {
+            json!({
+                "__type": "EnhancedLocationType:#Exchange",
+                "DisplayName": room.name,
+                "Id": room.address,
+                "IdType": "Directory",
+                "LocationType": "ConferenceRoom",
+                "PostalAddress": {
+                    "__type": "PersonaPostalAddress:#Exchange",
+                    "Type": "Business",
+                    "LocationSource": "Resource",
+                    "LocationUri": room.address
+                }
+            })
+        })
+        .collect();
     if !event.location.trim().is_empty() {
-        item["Locations"] = json!([{
+        places.push(json!({
             "__type": "EnhancedLocationType:#Exchange",
             "DisplayName": event.location.trim()
-        }]);
+        }));
     }
-    cal_request(
+    if !places.is_empty() {
+        item["Locations"] = json!(places);
+    }
+    if !event.guests.is_empty() {
+        item["RequiredAttendees"] = guests(&event.guests);
+    }
+    if !event.rooms.is_empty() {
+        item["Resources"] = guests(&event.rooms);
+    }
+    if event.online {
+        item["IsOnlineMeeting"] = json!(true);
+        item["OnlineMeetingProvider"] = json!("TeamsForBusiness");
+    }
+    let mut request = cal_request(
         "CreateCalendarEvent",
         json!({
             "__type": "CreateItemRequest:#Exchange",
@@ -154,8 +209,12 @@ fn create_request(event: &NewCalendarEvent) -> Value {
                     "Id": event.folder_id.as_str()
                 }
             },
-            // Personal event only; never email external attendees automatically.
-            "SendMeetingInvitations": "SendToNone",
+            // Nothing is mailed unless the person invited somebody.
+            "SendMeetingInvitations": if event.invites() {
+                "SendToAllAndSaveCopy"
+            } else {
+                "SendToNone"
+            },
             "ClientSupportsIrm": false,
             "ItemShape": {
                 "__type": "ItemResponseShape:#Exchange",
@@ -163,7 +222,10 @@ fn create_request(event: &NewCalendarEvent) -> Value {
             },
             "Items": [item]
         }),
-    )
+    );
+    // Times without an offset are read in the request's own zone.
+    request["body"]["Header"]["TimeZoneContext"]["TimeZoneDefinition"]["Id"] = json!(event.zone);
+    request
 }
 
 fn parse_folders(data: &Value) -> Result<Vec<CalendarFolder>> {
@@ -213,20 +275,8 @@ fn parse_events(data: &Value, fallback_folder: &FolderId) -> Result<Vec<Calendar
             .as_str()
             .and_then(|s| s.parse::<FolderId>().ok())
             .unwrap_or_else(|| fallback_folder.clone());
-        let response = match it["ResponseType"].as_str() {
-            Some("Organizer") => EventResponse::Organizer,
-            Some("Tentative") => EventResponse::Tentative,
-            Some("Accept") => EventResponse::Accept,
-            Some("Decline") => EventResponse::Decline,
-            Some("NoResponseReceived") => EventResponse::NoResponseReceived,
-            _ => EventResponse::Unknown,
-        };
-        let location = it["Location"]["DisplayName"]
-            .as_str()
-            .or_else(|| it["Locations"][0]["DisplayName"].as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
+        let response = crate::wire::answer(&it["ResponseType"]);
+        let location = crate::wire::place(it);
         let organizer = it["Organizer"]["Mailbox"]["Name"]
             .as_str()
             .or_else(|| it["Organizer"]["Mailbox"]["EmailAddress"].as_str())
@@ -251,6 +301,9 @@ fn parse_events(data: &Value, fallback_folder: &FolderId) -> Result<Vec<Calendar
             location,
             organizer,
             preview: it["Preview"].as_str().unwrap_or_default().to_owned(),
+            reminder: (it["ReminderIsSet"] == true)
+                .then(|| it["ReminderMinutesBeforeStart"].as_u64()?.try_into().ok())
+                .flatten(),
         });
     }
     events.sort_by(|a, b| a.start.cmp(&b.start).then(a.subject.cmp(&b.subject)));
@@ -318,6 +371,7 @@ impl Session {
 mod tests {
     use super::*;
     use crate::tests::{page, startup};
+    use outlook_core::calendar::EventResponse;
 
     struct CalTransport {
         replies: std::collections::VecDeque<Value>,
@@ -423,6 +477,10 @@ mod tests {
             end: "2026-12-22T11:00:00".into(),
             location: "Desk".into(),
             body: "Deep work".into(),
+            zone: "Taipei Standard Time".into(),
+            guests: Vec::new(),
+            rooms: Vec::new(),
+            online: false,
         };
         let CalendarResult::Created(created_id) =
             service.calendar(&CalendarCommand::Create(new_ev)).unwrap()
@@ -438,5 +496,47 @@ mod tests {
             service.transport.seen[3].0["body"]["Body"]["SendMeetingInvitations"],
             "SendToNone"
         );
+    }
+
+    #[test]
+    fn a_meeting_invites_people_books_rooms_and_asks_for_a_teams_link() {
+        let person = |name: &str, address: &str| Person {
+            name: name.into(),
+            address: address.into(),
+            detail: String::new(),
+        };
+        let mut event = NewCalendarEvent {
+            folder_id: "Cal1".parse().unwrap(),
+            subject: "Review".into(),
+            start: "2026-12-29T10:00:00".into(),
+            end: "2026-12-29T11:00:00".into(),
+            zone: "Taipei Standard Time".into(),
+            location: String::new(),
+            body: String::new(),
+            guests: vec![person("", "maya@example.invalid")],
+            rooms: vec![person("Atlas", "atlas@example.invalid")],
+            online: true,
+        };
+        let request = create_request(&event);
+        let header = &request["body"]["Header"]["TimeZoneContext"]["TimeZoneDefinition"];
+        assert_eq!(header["Id"], "Taipei Standard Time");
+        let body = &request["body"]["Body"];
+        assert_eq!(body["SendMeetingInvitations"], "SendToAllAndSaveCopy");
+        let item = &body["Items"][0];
+        assert_eq!(
+            item["RequiredAttendees"][0]["Mailbox"]["Name"],
+            "maya@example.invalid"
+        );
+        assert_eq!(
+            item["Resources"][0]["Mailbox"]["EmailAddress"],
+            "atlas@example.invalid"
+        );
+        assert_eq!(item["Locations"][0]["DisplayName"], "Atlas");
+        assert_eq!(item["OnlineMeetingProvider"], "TeamsForBusiness");
+        (event.guests, event.rooms, event.online) = (Vec::new(), Vec::new(), false);
+        let body = &create_request(&event)["body"]["Body"];
+        assert_eq!(body["SendMeetingInvitations"], "SendToNone");
+        assert!(body["Items"][0]["RequiredAttendees"].is_null());
+        assert!(body["Items"][0]["IsOnlineMeeting"].is_null());
     }
 }

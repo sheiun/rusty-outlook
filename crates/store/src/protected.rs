@@ -28,9 +28,14 @@ const HEADER: &[u8; 5] = b"ROCH\x01";
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const KEYCHAIN_ACCOUNT: &str = "cache-sqlcipher-v1";
+#[cfg(not(target_os = "macos"))]
 const KEYRING_LABEL: &str = "Rusty Outlook offline cache key";
+#[cfg(not(target_os = "macos"))]
 const KEYRING_ATTRS: [(&str, &str); 2] =
     [("application", "rusty-outlook"), ("cache", "sqlcipher-v1")];
+#[cfg(not(target_os = "macos"))]
 const LEGACY_ATTRS: [(&str, &str); 2] = [("application", "rusty-outlook"), ("cache", "v1")];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +61,66 @@ pub trait CacheKeyStore {
 
 pub struct SystemCacheKeyring;
 
+/// macOS login Keychain backend. One generic password per attribute set.
+#[cfg(target_os = "macos")]
+mod keychain {
+    use super::*;
+    use security_framework::passwords::{
+        delete_generic_password, get_generic_password, set_generic_password,
+    };
+
+    const SERVICE: &str = "rusty-outlook";
+    const NOT_FOUND: i32 = -25300; // errSecItemNotFound
+
+    pub(super) fn get(account: &str) -> CacheResult<Option<[u8; KEY_LEN]>> {
+        let raw = match get_generic_password(SERVICE, account) {
+            Ok(raw) => Zeroizing::new(raw),
+            Err(e) if e.code() == NOT_FOUND => return Ok(None),
+            Err(_) => return Err(CacheError::Keyring),
+        };
+        let decoded = Zeroizing::new(
+            BASE64_STANDARD
+                .decode(raw.as_slice())
+                .map_err(|_| CacheError::Keyring)?,
+        );
+        decoded
+            .as_slice()
+            .try_into()
+            .map(Some)
+            .map_err(|_| CacheError::Keyring)
+    }
+
+    pub(super) fn set(account: &str, key: &[u8; KEY_LEN]) -> CacheResult<()> {
+        let encoded = Zeroizing::new(BASE64_STANDARD.encode(key));
+        set_generic_password(SERVICE, account, encoded.as_bytes()).map_err(|_| CacheError::Keyring)
+    }
+
+    pub(super) fn delete(account: &str) -> CacheResult<()> {
+        match delete_generic_password(SERVICE, account) {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == NOT_FOUND => Ok(()),
+            Err(_) => Err(CacheError::Keyring),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+// The pre-SQLCipher cache never shipped on macOS, so no legacy key can exist.
+impl CacheKeyStore for SystemCacheKeyring {
+    fn get(&self) -> CacheResult<Option<[u8; KEY_LEN]>> {
+        keychain::get(KEYCHAIN_ACCOUNT)
+    }
+
+    fn set(&self, key: &[u8; KEY_LEN]) -> CacheResult<()> {
+        keychain::set(KEYCHAIN_ACCOUNT, key)
+    }
+
+    fn delete(&self) -> CacheResult<()> {
+        keychain::delete(KEYCHAIN_ACCOUNT)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn run_async<F: std::future::Future>(future: F) -> CacheResult<F::Output> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -64,6 +129,7 @@ fn run_async<F: std::future::Future>(future: F) -> CacheResult<F::Output> {
     Ok(rt.block_on(future))
 }
 
+#[cfg(not(target_os = "macos"))]
 impl SystemCacheKeyring {
     fn read_key(attrs: &[(&str, &str); 2]) -> CacheResult<Option<[u8; KEY_LEN]>> {
         run_async(async {
@@ -101,6 +167,7 @@ impl SystemCacheKeyring {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 impl CacheKeyStore for SystemCacheKeyring {
     fn get(&self) -> CacheResult<Option<[u8; KEY_LEN]>> {
         Self::read_key(&KEYRING_ATTRS)
@@ -199,6 +266,59 @@ impl<K: CacheKeyStore> ProtectedCache<K> {
 
     pub fn save(&mut self, mail: &Mailbox, address: &str) -> CacheResult<()> {
         let _lock = self.lock(true)?;
+        let mut snapshot = CachedMailbox::from_mailbox(mail, address);
+        let folders = std::mem::take(&mut snapshot.folders);
+        let threads = std::mem::take(&mut snapshot.threads);
+        let payload = Zeroizing::new(serde_json::to_vec(&snapshot).map_err(|_| CacheError::Io)?);
+        let mut remaining = MAX_CACHE_BYTES
+            .checked_sub(payload.len() as u64)
+            .ok_or(CacheError::Io)?;
+        let mut db = self.writable()?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| CacheError::Io)?;
+        tx.execute("INSERT INTO mailbox_snapshot VALUES(1, ?1)
+            ON CONFLICT(slot) DO UPDATE SET payload=excluded.payload WHERE payload<>excluded.payload", [payload.as_slice()])
+            .map_err(|_| CacheError::Io)?;
+        write_records(&tx, Records::Folders, &folders, &mut remaining)?;
+        write_records(&tx, Records::Threads, &threads, &mut remaining)?;
+        tx.commit().map_err(|_| CacheError::Io)?;
+        if remove_cache_file(&self.root.join(LEGACY_FILE))? {
+            self.keys.delete_legacy()?;
+        }
+        Ok(())
+    }
+
+    /// Text derived from mail that the app keeps beside the mailbox. It is
+    /// encrypted and cleared together with it.
+    pub fn load_note(&mut self) -> CacheResult<Option<Vec<u8>>> {
+        use rusqlite::OptionalExtension;
+        let Some(_lock) = self.lock(false)? else {
+            return Ok(None);
+        };
+        if !private_file(&self.file_path())? {
+            return Ok(None);
+        }
+        let key = Zeroizing::new(self.keys.get()?.ok_or(CacheError::Keyring)?);
+        self.database(&key)?
+            .query_row("SELECT payload FROM app_note WHERE slot=1", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|_| CacheError::Corrupt)
+    }
+
+    pub fn save_note(&mut self, note: &[u8]) -> CacheResult<()> {
+        let _lock = self.lock(true)?;
+        self.writable()?
+            .execute("INSERT OR REPLACE INTO app_note VALUES(1, ?1)", [note])
+            .map(drop)
+            .map_err(|_| CacheError::Io)
+    }
+
+    /// The database, created with a new key when there is none. The caller
+    /// holds the lock.
+    fn writable(&self) -> CacheResult<rusqlite::Connection> {
         let path = self.file_path();
         let existing = private_file(&path)?;
         let key = match self.keys.get()? {
@@ -213,13 +333,6 @@ impl<K: CacheKeyStore> ProtectedCache<K> {
                 key
             }
         };
-        let mut snapshot = CachedMailbox::from_mailbox(mail, address);
-        let folders = std::mem::take(&mut snapshot.folders);
-        let threads = std::mem::take(&mut snapshot.threads);
-        let payload = Zeroizing::new(serde_json::to_vec(&snapshot).map_err(|_| CacheError::Io)?);
-        let mut remaining = MAX_CACHE_BYTES
-            .checked_sub(payload.len() as u64)
-            .ok_or(CacheError::Io)?;
         if !existing {
             OpenOptions::new()
                 .write(true)
@@ -228,20 +341,7 @@ impl<K: CacheKeyStore> ProtectedCache<K> {
                 .open(&path)
                 .map_err(|_| CacheError::Io)?;
         }
-        let mut db = self.database(&key)?;
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|_| CacheError::Io)?;
-        tx.execute("INSERT INTO mailbox_snapshot VALUES(1, ?1)
-            ON CONFLICT(slot) DO UPDATE SET payload=excluded.payload WHERE payload<>excluded.payload", [payload.as_slice()])
-            .map_err(|_| CacheError::Io)?;
-        write_records(&tx, Records::Folders, &folders, &mut remaining)?;
-        write_records(&tx, Records::Threads, &threads, &mut remaining)?;
-        tx.commit().map_err(|_| CacheError::Io)?;
-        if remove_cache_file(&self.root.join(LEGACY_FILE))? {
-            self.keys.delete_legacy()?;
-        }
-        Ok(())
+        self.database(&key)
     }
 
     pub fn clear(&mut self) -> CacheResult<()> {
@@ -313,7 +413,11 @@ impl<K: CacheKeyStore> ProtectedCache<K> {
                 payload BLOB NOT NULL CHECK(length(payload) <= 67108864)
             );
             CREATE TABLE IF NOT EXISTS mailbox_folders (position INTEGER PRIMARY KEY, payload BLOB NOT NULL);
-            CREATE TABLE IF NOT EXISTS mailbox_threads (position INTEGER PRIMARY KEY, payload BLOB NOT NULL);")
+            CREATE TABLE IF NOT EXISTS mailbox_threads (position INTEGER PRIMARY KEY, payload BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS app_note (
+                slot INTEGER PRIMARY KEY CHECK(slot=1),
+                payload BLOB NOT NULL CHECK(length(payload) <= 4194304)
+            );")
             .map_err(|_| CacheError::Corrupt)?;
         Ok(db)
     }
@@ -758,6 +862,7 @@ impl CachedMailbox {
                         is_read: i.is_read,
                         is_draft: i.is_draft,
                         attachments,
+                        meeting: None,
                     },
                 }));
             }
@@ -878,6 +983,38 @@ mod tests {
             *self.legacy.borrow_mut() = None;
             Ok(())
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "writes a throwaway item to the login Keychain"]
+    fn keychain_round_trips_overwrites_and_deletes() {
+        const ACCOUNT: &str = "test-cache";
+        keychain::delete(ACCOUNT).unwrap();
+        assert_eq!(keychain::get(ACCOUNT).unwrap(), None);
+        for key in [[7; KEY_LEN], [9; KEY_LEN]] {
+            keychain::set(ACCOUNT, &key).unwrap();
+            assert_eq!(keychain::get(ACCOUNT).unwrap(), Some(key));
+        }
+        keychain::delete(ACCOUNT).unwrap();
+        assert_eq!(keychain::get(ACCOUNT).unwrap(), None);
+    }
+
+    #[test]
+    fn a_note_is_encrypted_kept_beside_the_mailbox_and_cleared_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("rusty-outlook");
+        let mut cache = ProtectedCache::at(root.clone(), MemCacheKeys::default());
+        assert_eq!(cache.load_note(), Ok(None));
+        cache.save_note(b"Confidential note").unwrap();
+        cache.save_note(b"Confidential later").unwrap();
+        let mail = Mailbox::new("acct".parse().unwrap(), "mbox".parse().unwrap());
+        cache.save(&mail, "me@example.invalid").unwrap();
+        assert_eq!(cache.load_note().unwrap().unwrap(), b"Confidential later");
+        let file = fs::read(root.join(FILE_NAME)).unwrap();
+        assert!(!file.windows(12).any(|part| part == b"Confidential"));
+        cache.clear().unwrap();
+        assert_eq!(cache.load_note(), Ok(None));
     }
 
     #[test]

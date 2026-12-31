@@ -28,6 +28,13 @@ impl Reader {
             .p_2()
             .rounded_md()
             .bg(rgb(self.colors.sidebar))
+            .on_mouse_down(MouseButton::Right, {
+                let (item, file) = (item.id.clone(), file.clone());
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.attachment_menu(item.clone(), &file, cx);
+                })
+            })
             .child(
                 div()
                     .px_2()
@@ -46,10 +53,7 @@ impl Reader {
         let Some(id) = file.id.clone() else {
             return row;
         };
-        if self.config.is_some()
-            || self.model.mode.startup_page
-            || self.model.mode.access.lists != Access::Verified
-        {
+        if !self.can_download() {
             return row;
         }
         if let Some(Action::Transfer(task)) = &self.model.pending
@@ -66,55 +70,102 @@ impl Reader {
             return row;
         }
         let key = item.id.clone();
-        row.child(
+        row.when(outlook_web::openable(&name), |row| {
+            let (key, id, name) = (key.clone(), id.clone(), name.clone());
+            row.child(
+                div()
+                    .id(format!("open-{}-{}", index.0, index.1))
+                    .cursor_pointer()
+                    .text_color(rgb(self.colors.blue))
+                    .child("Preview")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.preview_attachment(key.clone(), id.clone(), &name, cx);
+                    })),
+            )
+        })
+        .child(
             div()
                 .id(format!("download-{}-{}", index.0, index.1))
                 .cursor_pointer()
                 .text_color(rgb(self.colors.blue))
                 .child("Save as…")
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.choosing_destination || this.writing() {
-                        return;
-                    }
-                    let Some(conv) = this.selected_id() else {
-                        return;
-                    };
-                    let generation = this.model.generation;
-                    let key = key.clone();
-                    let id = id.clone();
-                    let Some(home) = std::env::var_os("HOME") else {
-                        return;
-                    };
-                    let picker = cx.prompt_for_new_path(std::path::Path::new(&home), Some(&name));
-                    this.choosing_destination = true;
-                    cx.notify();
-                    cx.spawn(async move |this, cx| {
-                        let result = picker.await;
-                        let _ = this.update(cx, |this, cx| {
-                            if generation != this.model.generation {
-                                return;
-                            }
-                            this.choosing_destination = false;
-                            if this.selected_id().as_ref() != Some(&conv) || this.writing() {
-                                cx.notify();
-                                return;
-                            }
-                            match result {
-                                Ok(Ok(Some(path))) => this.request(
-                                    Action::Transfer(Arc::new(Transfer::Download(
-                                        conv, key, id, path,
-                                    ))),
-                                    cx,
-                                ),
-                                Ok(Ok(None)) => (),
-                                _ => this.model.status = "Couldn’t choose a destination.",
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .detach();
+                    this.save_attachment(key.clone(), id.clone(), &name, cx);
                 })),
         )
+    }
+
+    pub(super) fn can_download(&self) -> bool {
+        self.config.is_none()
+            && !self.model.mode.startup_page
+            && self.model.mode.access.lists == Access::Verified
+    }
+
+    pub(super) fn preview_attachment(
+        &mut self,
+        item: outlook_core::ItemId,
+        id: outlook_core::AttachmentId,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.choosing_destination || self.writing() {
+            return;
+        }
+        let Some(conversation) = self.selected_id() else {
+            return;
+        };
+        let Some(path) = outlook_web::open_destination(name) else {
+            self.model.status = "Couldn’t prepare a private folder for this file.";
+            cx.notify();
+            return;
+        };
+        let task = Transfer::Download(conversation, item, id, path);
+        self.request(Action::Transfer(Arc::new(task)), cx);
+    }
+
+    pub(super) fn save_attachment(
+        &mut self,
+        key: outlook_core::ItemId,
+        id: outlook_core::AttachmentId,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.choosing_destination || self.writing() {
+            return;
+        }
+        let Some(conv) = self.selected_id() else {
+            return;
+        };
+        let generation = self.model.generation;
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let picker = cx.prompt_for_new_path(std::path::Path::new(&home), Some(name));
+        self.choosing_destination = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = picker.await;
+            let _ = this.update(cx, |this, cx| {
+                if generation != this.model.generation {
+                    return;
+                }
+                this.choosing_destination = false;
+                if this.selected_id().as_ref() != Some(&conv) || this.writing() {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(path))) => this.request(
+                        Action::Transfer(Arc::new(Transfer::Download(conv, key, id, path))),
+                        cx,
+                    ),
+                    Ok(Ok(None)) => (),
+                    _ => this.model.status = "Couldn’t choose a destination.",
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn cancel_file(&mut self, cx: &mut Context<Self>) {

@@ -39,11 +39,13 @@ actions have partial live coverage on disposable mail. See the tracker for detai
 
 Use **New mail** or **Ctrl+N**, or reply, reply all or forward from a
 message. Enter full email addresses separated by commas or semicolons.
+New messages and responses include your Outlook signature.
 When mailbox drafts are available, edits save after a pause. **Ctrl+S**
 saves immediately. Close a saved editor and choose **Edit draft** in
 Drafts to resume. **Attach file** uploads to the mailbox draft (up to
 10 MiB per file). Review all attachments, including files added by Outlook
-on replies. Use **Save as…** for incoming files up to 25 MiB via
+on replies. Use **Preview** to view incoming documents and images, or **Save as…**
+for any file, up to 25 MiB via
 `attachments.office.net`. Live download verification is pending.
 
 When a mailbox sensitivity-label policy loads at sign-in
@@ -55,11 +57,42 @@ Offline demos keep the working draft in memory.
 
 The app checks the primary mailbox identity before showing mail. Message text
 is rendered locally with [remote content blocked](docs/adr/0003-remote-content.md).
-Click a visible HTTPS link to review its destination before opening it in
+On macOS messages keep their [original format](docs/adr/0022-formatted-mail-in-system-web-view.md)
+with tables, colors and embedded pictures. Scripts never run. Use **Load remote
+pictures**, **Show as text** or **Original colors** to change one message.
+Replies and forwards [keep that format](docs/adr/0023-responses-keep-the-original-format.md)
+below your text. Choose **Edit as text** first to change the quoted part.
+While the app is open, [notifications](docs/adr/0024-new-mail-notifications.md) name the
+sender and subject of new Inbox mail, and remind you of meetings. Closing the window
+keeps it running. Quit ends it.
+The [calendar](docs/adr/0027-calendar-and-meetings.md) uses local time. Invite people,
+find a free room and time, add a Teams link and answer invitations from mail.
+Format text, paste pictures and drop files [into a draft](docs/adr/0028-formatting-and-placed-pictures.md).
+Click a visible link to review its destination before opening it in
 your default browser. The bounded, read-only offline cache uses SQLCipher with
 a separate key in Linux Secret Service ([ADR 0020](docs/adr/0020-sqlcipher-mailbox-cache.md)).
 Your account policy determines whether sign-in survives a restart.
 See the [tracker](docs/tracker.md) for verified features.
+
+## AI help and agents
+
+**AI** above a conversation summarizes it, drafts a reply or answers a question with
+Claude Code as it is set up on your computer. It gets no tools, and nothing is sent
+until you click a command or turn on the daily overview.
+
+To let a local agent use the app, turn on **Account > AI agent access** and run the
+copied command, for example:
+
+```sh
+claude mcp add --scope user rusty-outlook -- \
+  '/Applications/Rusty Outlook.app/Contents/MacOS/rusty-outlook' --mcp
+```
+
+Agents can read mail and calendar and prepare drafts and meetings for you to check.
+They [cannot send, delete or answer](docs/adr/0029-ai-help-and-agent-access.md).
+
+**Overview** lists what new mail asks of you, what is good to know, and the rest in short.
+Turn it on there to get one every day at 08:30 and 17:30. The app has to be running.
 
 ## Try without an account
 

@@ -43,7 +43,7 @@ pub(super) fn thread() -> Value {
         "ConversationNodes":[{"InternetMessageId":"<synthetic>","ParentInternetMessageId":"<parent>","IsRootNode":false,"Items":[
           {"__type":"Message:#Exchange","ItemId":{"Id":"one"},"ParentFolderId":{"Id":"S"},"DateTimeReceived":"2026-12-11T09:00:01+03:00",
            "UniqueBody":{"BodyType":"Text","Value":"https://track.invalid/link"}},
-          {"__type":"MeetingRequest:#Exchange","ItemId":{"Id":"two"}},
+          {"__type":"Task:#Exchange","ItemId":{"Id":"two"}},
           {"__type":"Message:#Exchange","ItemId":{"Id":"three"},"Preview":"Safe",
            "UniqueBody":{"BodyType":"HTML","Value":"<img src='https://track.invalid/1'><style>@import url(https://track.invalid/style)</style><script>fetch('/')</script>"}}
         ]}]}}),
@@ -792,7 +792,7 @@ fn standalone_item_requires_matching_ids_and_complete_unprotected_text() {
         ("IsRightsManaged", json!(true)),
         ("IsEncrypted", json!(true)),
         ("RightsManagementLicenseData", json!({})),
-        ("__type", json!("MeetingRequest:#Exchange")),
+        ("__type", json!("Task:#Exchange")),
         (
             "NormalizedBody",
             json!({"BodyType":"Text","Value":"partial","IsTruncated":true}),
@@ -1318,7 +1318,7 @@ fn moves_are_confined_to_a_current_named_destination_and_source() {
         })
         .unwrap();
         let mut change = MoveConversation {
-            conversation: "Ab".parse().unwrap(),
+            conversations: vec!["Ab".parse().unwrap()],
             destination: "S".parse().unwrap(),
             role,
         };
@@ -1342,6 +1342,16 @@ fn moves_are_confined_to_a_current_named_destination_and_source() {
             Err(Error::Checkpoint)
         );
         assert_eq!(service.transport.writes, 1);
+        change.conversations = vec!["Ab".parse().unwrap(), "ab".parse().unwrap()];
+        assert!(change.matches(&inbox.mail));
+        let request = change.request(&"In".parse().unwrap());
+        let actions = &request["body"]["Body"]["ConversationActions"];
+        assert_eq!(actions[1]["ConversationId"]["Id"], "ab");
+        // One result for two conversations leaves the outcome open.
+        let reply = single(json!({"__type":"ApplyConversationActionResponseMessage:#Exchange"}));
+        assert_eq!(change.validate_result(&reply), Err(Error::WriteUnconfirmed));
+        change.conversations[1] = "Ab".parse().unwrap();
+        assert!(!change.matches(&inbox.mail));
     }
 }
 
@@ -1385,4 +1395,54 @@ fn flags_and_categories_parse_and_dispatch_apply_conversation_action() {
     assert_eq!(act["Action"], "Flag");
     assert_eq!(act["Flag"]["FlagStatus"], "Flagged");
     assert_eq!(act["ContextFolderId"]["BaseFolderId"]["Id"], "In");
+}
+
+#[test]
+fn meeting_messages_are_readable_and_name_their_calendar_entry() {
+    use outlook_core::calendar::{EventResponse, MeetingKind};
+    let read = |kind: &str, extra: Value| {
+        let mut item = json!({"__type":kind,"ItemId":{"Id":"M"},
+            "Start":"2026-12-29T02:00:00Z","End":"2026-12-29T02:30:00Z",
+            "Location":{"DisplayName":"Atlas"},"ResponseType":"NoResponseReceived",
+            "Organizer":{"Mailbox":{"Name":"Maya"}},"AssociatedCalendarItemId":{"Id":"Ev"},
+            "UniqueBody":{"BodyType":"Text","Value":"Please join"}});
+        for (key, value) in extra.as_object().unwrap() {
+            item[key] = value.clone();
+        }
+        let data = single(json!({"Conversation":{"ConversationId":{"Id":"Ab"},
+            "ConversationNodes":[{"InternetMessageId":"<m>","Items":[item]}]}}));
+        wire::thread(&data, &"Ab".parse().unwrap(), &[]).unwrap()
+    };
+    // The suffix depends on the requested protocol version.
+    for kind in [
+        "MeetingRequest:#Exchange",
+        "MeetingRequestMessageType:#Exchange",
+    ] {
+        let found = read(kind, json!({}));
+        assert_eq!(found.unsupported, 0);
+        let meeting = found.items[0].details.meeting.as_ref().unwrap();
+        assert_eq!(meeting.kind, MeetingKind::Request);
+        assert_eq!(meeting.location.as_deref(), Some("Atlas"));
+        assert_eq!(meeting.event.as_ref().unwrap().as_str(), "Ev");
+    }
+    let answer = read(
+        "MeetingResponseMessageType:#Exchange",
+        json!({"ResponseType":"Decline"}),
+    );
+    assert_eq!(
+        answer.items[0].details.meeting.as_ref().unwrap().kind,
+        MeetingKind::Answer(EventResponse::Decline)
+    );
+    let gone = read("MeetingCancellation:#Exchange", json!({}));
+    assert_eq!(
+        gone.items[0].details.meeting.as_ref().unwrap().kind,
+        MeetingKind::Cancelled
+    );
+    // An unreadable time shows the message without a card.
+    let odd = read("MeetingRequest:#Exchange", json!({"Start":"soon"}));
+    assert!(odd.items[0].details.meeting.is_none());
+    assert_eq!(
+        read("MeetingRequest:#Exchange", json!({"IsEncrypted":true})).unsupported,
+        1
+    );
 }

@@ -60,22 +60,7 @@ impl SetRead {
                     return Err(Error::Identity);
                 }
             }
-            ReadScope::Conversations(ids) => {
-                let results = array(&data["Body"]["ResponseMessages"]["Items"])?;
-                let mut incomplete = results.len() != ids.len();
-                for result in results {
-                    match super::success(result) {
-                        Err(e @ (Error::AccessDenied | Error::Expired)) => return Err(e),
-                        Ok(v)
-                            if v["__type"]
-                                == "ApplyConversationActionResponseMessage:#Exchange" => {}
-                        _ => incomplete = true,
-                    }
-                }
-                if incomplete {
-                    return Err(Error::WriteUnconfirmed);
-                }
-            }
+            ReadScope::Conversations(ids) => super::applied(data, ids.len())?,
         }
         Ok(())
     }
